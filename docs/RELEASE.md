@@ -1,6 +1,6 @@
 # Release process
 
-The active GitHub Actions workflows are [Quality](../.github/workflows/quality.yml), [Release candidate](../.github/workflows/release.yml) and [Publish qualified release](../.github/workflows/publish-release.yml). They package **Tauri and the 3DS app**. A `vX.Y.Z` tag runs the full quality suite, then builds macOS Apple Silicon, macOS Intel and Windows x64 sequentially so their updater entries merge into one `latest.json`. It attaches the 3DS `.3dsx` and `.cia`, validates all expected platforms and files, generates SHA-256 checksums, and leaves the GitHub Release **as a draft**.
+The [Quality](../.github/workflows/quality.yml), [Release candidate](../.github/workflows/release.yml) and [Publish qualified release](../.github/workflows/publish-release.yml) workflows package **Tauri and the 3DS app**. A `vX.Y.Z` tag runs the full quality suite and builds macOS Apple Silicon, macOS Intel and Windows x64 packages. The final job verifies all three updater signatures before writing `latest.json`. It attaches the console packages, source archives, build information, release notes and SHA-256 checksums to a **draft** GitHub Release.
 
 macOS packages use ad-hoc signing, without Apple Developer membership or notarization. Windows installers have no Authenticode signature. Configure the updater keys below, then qualify the installers and updater before publishing a candidate. Pushes to `main` and pull requests run lightweight Linux checks, but do not publish a version.
 
@@ -23,6 +23,8 @@ Official builds include the public 3Decks Twitch Client ID. Forks distributed as
 No Apple or Windows code-signing certificates or secrets are needed. `bundle.macOS.signingIdentity` is `"-"` in the shared Tauri configuration, so local and release bundles use ad-hoc signing. The release workflow fails early if updater keys are missing or JavaScript/Rust Tauri versions disagree. Before bundling, `tools/prepare_desktop_release.py` injects the public key into `plugins.updater` in the release overlay. The same key is embedded at compile time; adding it later cannot make an already built binary update-capable. Tauri generates updater bundles and `.sig` files only for release builds via `apps/desktop/src-tauri/tauri.release.conf.json`.
 
 ## Prepare a candidate
+
+Write the English notes in `docs/releases/vX.Y.Z.md` before tagging. The draft description, `RELEASE-NOTES.md` and updater share this text. Include the download table with the new version number.
 
 1. Update all three desktop versions: `apps/desktop/package.json`, `apps/desktop/src-tauri/Cargo.toml`, `apps/desktop/src-tauri/tauri.conf.json`. Refresh `apps/desktop/package-lock.json` and `apps/desktop/src-tauri/Cargo.lock` if needed. The tag validator rejects mismatches.
 2. Run local frontend, Rust and console tests. Review the platform matrix and the [Windows test plan](../apps/desktop/docs/WINDOWS_TEST_PLAN.md). Build and test an installable candidate on both operating systems, following [qualification](QUALIFICATION.md).

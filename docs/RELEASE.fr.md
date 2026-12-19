@@ -1,5 +1,7 @@
 # Publier une version
 
+Rédiger les notes en anglais dans `docs/releases/vX.Y.Z.md` avant de créer le tag. Actualiser le tableau des téléchargements. Le brouillon, le fichier `RELEASE-NOTES.md` et le programme de mise à jour reprennent ce texte. Le workflow vérifie les trois signatures avant de générer `latest.json` et joint les archives des sources et les informations de compilation.
+
 [Documentation](README.fr.md) · [English](RELEASE.md)
 
 Les workflows [Qualité](../.github/workflows/quality.yml), [Release candidate](../.github/workflows/release.yml) et [Publication](../.github/workflows/publish-release.yml) produisent l’application Tauri et les paquets 3DS. Un tag `vX.Y.Z` vérifie le code, construit les versions macOS Apple Silicon, macOS Intel et Windows x64, puis ajoute les fichiers `.3dsx` et `.cia`, `latest.json`, les signatures et les sommes SHA-256 à une Release GitHub **en brouillon**. Les pushes sur `main` et les pull requests effectuent des contrôles légers sur Linux.

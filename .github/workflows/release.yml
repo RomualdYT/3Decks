@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@v7
       - run: python3 -m unittest discover -s tools -p test_release_configuration.py
       - run: python3 tools/check_release_version.py "${GITHUB_REF_NAME}"
+      - run: test -s "docs/releases/$GITHUB_REF_NAME.md"
       - name: Check updater keys before starting builds
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -54,18 +55,21 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 1 # each runner merges its platform into the same latest.json
+      max-parallel: 1 # All runners upload to the same draft.
       matrix:
         include:
           - name: macOS Apple Silicon
             os: macos-latest
             target: aarch64-apple-darwin
+            bundles: app,dmg
           - name: macOS Intel
             os: macos-latest
             target: x86_64-apple-darwin
+            bundles: app,dmg
           - name: Windows x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            bundles: nsis
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -106,10 +110,10 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: 3Decks ${{ github.ref_name }}
           releaseDraft: true
-          generateReleaseNotes: true
-          uploadUpdaterJson: true
+          # Assemble a single manifest from the signed packages in the final job.
+          uploadUpdaterJson: false
           uploadUpdaterSignatures: true
-          args: --config src-tauri/tauri.release.conf.json --target ${{ matrix.target }}
+          args: --config src-tauri/tauri.release.conf.json --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
       - name: Verify macOS media automation entitlement in the signed app
         if: runner.os == 'macOS'
         shell: bash
@@ -145,18 +149,27 @@ jobs:
         with:
           name: homebrew-3ds
           path: console
-      - name: Upload 3DS packages to draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" console/deck3ds.3dsx console/deck3ds.cia --clobber
-      - name: Check signed updater manifest and compute checksums
+      - name: Collect desktop and console packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          gh release edit "$GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
           mkdir release-assets
           gh release download "$GITHUB_REF_NAME" --dir release-assets
+          cp console/deck3ds.{3dsx,cia} release-assets/
+      - name: Verify updater signatures and prepare release files
+        env:
+          DECKS_UPDATER_PUBKEY: ${{ vars.DECKS_UPDATER_PUBKEY }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y minisign
+          python3 tools/prepare_release_assets.py release-assets
           python3 tools/check_release_assets.py release-assets
-      - name: Upload checksums
+      - name: Attach packages, release notes, sources and checksums
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" release-assets/SHA256SUMS.txt --clobber
+        working-directory: release-assets
+        run: |
+          gh release upload "$GITHUB_REF_NAME" --clobber deck3ds.3dsx deck3ds.cia \
+            3Decks-*-source.{zip,tar.gz} RELEASE-NOTES.md BUILD-INFO.json latest.json SHA256SUMS.txt

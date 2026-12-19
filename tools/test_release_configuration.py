@@ -6,9 +6,11 @@ import plistlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from check_release_version import check_tauri_versions
 from prepare_desktop_release import TEMPLATE, prepare
+from prepare_release_assets import updater_platforms
 
 
 class ReleaseConfigurationTests(unittest.TestCase):
@@ -56,6 +58,31 @@ class ReleaseConfigurationTests(unittest.TestCase):
     def test_rejects_api_minor_mismatch(self):
         with self.assertRaisesRegex(ValueError, "Tauri version mismatch.*api"):
             check_tauri_versions(self.npm_lock(), self.cargo_lock("2.11.1", "2.8.1"))
+
+    @patch("prepare_release_assets.verify_signature")
+    def test_updater_uses_verified_public_downloads(self, verify):
+        packages = {
+            "darwin-aarch64": "aarch64.app.tar.gz",
+            "darwin-x86_64": "x64.app.tar.gz",
+            "windows-x86_64": "x64-setup.exe",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for arch in ("aarch64", "x64"):
+                (root / f"3Decks_1.2.3_{arch}.dmg").write_bytes(b"dmg")
+            for target, suffix in packages.items():
+                (root / f"3Decks_1.2.3_{suffix}.sig").write_text(target + "\n")
+            result = updater_platforms(root, "v1.2.3", "owner/repo", "public-key")
+            self.assertEqual(set(result), set(packages))
+            for target, suffix in packages.items():
+                name = f"3Decks_1.2.3_{suffix}"
+                verify.assert_any_call(root / name, target, "public-key")
+                self.assertEqual(result[target]["signature"], target)
+                self.assertEqual(result[target]["url"],
+                                 f"https://github.com/owner/repo/releases/download/v1.2.3/{name}?download=1")
+            (root / "3Decks_1.2.3_x64.dmg").unlink()
+            with self.assertRaisesRegex(ValueError, "Missing macOS installer"):
+                updater_platforms(root, "v1.2.3", "owner/repo", "public-key")
 
     def test_rejects_plugin_minor_mismatch(self):
         with self.assertRaisesRegex(ValueError, "Tauri version mismatch.*plugin-dialog"):
