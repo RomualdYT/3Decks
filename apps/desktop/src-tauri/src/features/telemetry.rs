@@ -27,11 +27,15 @@ impl Telemetry {
         }
         let providers = self.0.clone();
         tokio::task::spawn_blocking(move || {
+            let mut providers = providers.lock().unwrap();
+            if providers.is_none() {
+                // A failed system query must not take down the console connection.
+                // Keep the slot empty so the next sample can retry.
+                *providers = Providers::new().ok();
+            }
             providers
-                .lock()
-                .unwrap()
-                .get_or_insert_with(Providers::new)
-                .sample(visible)
+                .as_mut()
+                .map_or_else(|| json!({}), |p| p.sample(visible))
         })
         .await
         .unwrap_or_else(|_| json!({}))
@@ -49,18 +53,18 @@ struct Providers {
 }
 
 impl Providers {
-    fn new() -> Self {
-        let mut system = System::new();
+    fn new() -> Result<Self, sysinfo::Error> {
+        let mut system = System::new()?;
         system.refresh_cpu_usage();
-        Self {
+        Ok(Self {
             system,
-            disks: Disks::new_with_refreshed_list(),
-            networks: Networks::new_with_refreshed_list(),
+            disks: Disks::new_with_refreshed_list()?,
+            networks: Networks::new_with_refreshed_list()?,
             last_activity: None,
             last_memory: None,
             last_disk: None,
             cached: json!({}),
-        }
+        })
     }
 
     fn needs_update(&self, now: Instant, visible: bool) -> bool {

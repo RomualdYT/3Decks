@@ -96,7 +96,9 @@ pub(super) fn install_archive(archive: &Path, root: &Path) -> Result<String, Str
         let mut total = 0u64;
         for index in 0..zip.len() {
             let mut entry = zip.by_index(index).map_err(|e| e.to_string())?;
-            let name = entry.name().to_owned();
+            let name = entry
+                .name()
+                .map_err(|error| format!("Invalid archive filename: {error}"))?;
             let path = portable_path(name.trim_end_matches('/'))?;
             if !names.insert(name.to_ascii_lowercase()) {
                 return Err("Duplicate package entry".into());
