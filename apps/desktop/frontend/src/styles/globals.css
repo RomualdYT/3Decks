@@ -9,3 +9,9 @@
 @import "./responsive.css";
 @import "./decky.css";
 @import "./page-gallery.css";
+
+:root[data-minimized] *,
+:root[data-minimized] *::before,
+:root[data-minimized] *::after {
+  animation-play-state: paused !important;
+}

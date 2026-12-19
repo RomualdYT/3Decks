@@ -27,6 +27,16 @@ L’éditeur utilise la frontière typée `apps/desktop/frontend/src/api/client.
 
 Le réseau doit être de confiance : le transport n’est pas chiffré. Voir [Sécurité](SECURITY.fr.md). La configuration et la progression de l’assistant sont stockées séparément. L’assistant reprend à l’étape enregistrée après une relance.
 
+## Activité en arrière-plan
+
+La collecte de l’état du PC, la liste des fenêtres et les interrogations périodiques des extensions s’arrêtent quand aucune console n’est connectée et que l’éditeur est fermé ou réduit. La découverte réseau et les connexions restent disponibles. Une connexion ou la restauration de la fenêtre relance la collecte. Réduire conserve le brouillon en mémoire. Fermer libère la WebView.
+
+Sous Windows, un thread dédié conserve les abonnements audio et multimédias pendant l’activité. Les événements Win32 déclenchent la mise à jour des fenêtres. Des lectures périodiques compensent les événements manqués. Réduire l’éditeur demande à WebView2 de suspendre la page si le moteur le permet. Après cinq minutes de réduction continue, Windows peut libérer la WebView si l’éditeur a confirmé que son état est récupérable. Une sauvegarde en cours, un dialogue ouvert ou l’absence de réponse empêchent cette libération. Rouvrez l’éditeur depuis la zone de notification pour retrouver le brouillon, la page et la sélection. Le processus Rust conserve ces données en mémoire uniquement. Quitter 3Decks supprime le brouillon.
+
+L’éditeur Tauri visible regroupe les changements pendant 500 ms et demande les champs modifiés depuis la dernière révision reçue. Le bureau renvoie l’état complet si la révision diffère de celle qu’il attend. L’éditeur vérifie également l’état toutes les 30 secondes et à la réouverture. Le client HTTP conserve son intervalle de quatre secondes.
+
+Une tâche indépendante écoute les notifications autorisées via `NotificationChanged` sous Windows. Elle vérifie aussi la liste toutes les 30 secondes. Si les événements sont indisponibles, elle vérifie la liste toutes les 5 secondes en activité et toutes les 30 secondes au repos. La console reçoit le dernier résultat disponible sans attendre cette lecture. L’agent envoie un état complet à la connexion, puis lors de la première mise à jour qui suit chaque période de 30 secondes. Entre deux envois complets, il omet les champs inchangés que la console sait conserver.
+
 ## Frontières des plateformes
 
 Le flux commun se trouve dans `features/` ou `platform/system.rs` ; les appels propres aux OS restent sous `platform/macos/` et `platform/windows/`. Les opérations bloquantes utilisent le pool de tâches bloquantes de Tokio lorsque nécessaire. macOS utilise CoreAudio, Quartz et Apple Events. Windows utilise WASAPI, GSMTC, WinRT, `SendInput` et les API Win32. Les limites sont précisées dans la [matrice des plateformes](../apps/desktop/PLATFORM_STATUS.md) et le [plan d’essais Windows](../apps/desktop/docs/WINDOWS_TEST_PLAN.md). La distribution Linux viendra plus tard.

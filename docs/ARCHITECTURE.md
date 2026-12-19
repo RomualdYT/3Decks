@@ -27,6 +27,16 @@ The editor calls a typed boundary in `apps/desktop/frontend/src/api/client.ts`. 
 
 The network is intended for a trusted LAN. The transport is not encrypted; see [Security](SECURITY.md). The application config and onboarding progress are stored separately. The setup assistant resumes its saved step after a restart.
 
+## Background activity
+
+System sampling, window enumeration and periodic extension polls stop when no console is connected and the editor is closed or minimized. Discovery and the TCP listener stay available. Connecting a console or restoring the window resumes sampling. Minimizing keeps the draft in memory. Closing releases the WebView.
+
+On Windows a dedicated thread holds audio and media subscriptions while active. Win32 events trigger window list updates. Periodic reads catch missed changes. Minimizing the editor requests WebView2 suspension when supported. After five minutes of continuous minimization, the Windows app can release the WebView if the editor confirmed it can restore its state. An ongoing save, an open dialog or a missing reply prevents release. Reopen the editor from the tray to recover the draft, page and selection. The Rust process holds these in memory only. Quitting 3Decks discards the draft.
+
+While the Tauri editor is visible, the desktop groups changes for 500 ms. The editor requests fields changed since its last revision and receives a full state on a revision mismatch. It also checks every 30 seconds and on return. The HTTP client retains its four-second interval.
+
+When notifications are enabled and access is granted, a separate worker subscribes to `NotificationChanged` on Windows and checks the list every 30 seconds. Without event support, it polls every 5 seconds while active and every 30 seconds while idle. The console receives the latest cached result without waiting for the worker. Each connection receives a full state on handshake and on the first update after each 30-second interval. Between full updates the agent omits unchanged fields that the console retains.
+
 ## Platform boundaries
 
 Shared control flow belongs in `features/` or `platform/system.rs`; platform-specific APIs stay under `platform/macos/` and `platform/windows/`. Blocking system calls use Tokio's blocking pool where needed. macOS integrates CoreAudio, Quartz and Apple Events. Windows uses WASAPI, GSMTC, WinRT, `SendInput` and Win32 shell/window APIs. Some features have deliberate OS limits, listed in the [platform matrix](../apps/desktop/PLATFORM_STATUS.md) and [Windows test plan](../apps/desktop/docs/WINDOWS_TEST_PLAN.md). Linux distribution is deferred.

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { editorVisible, pollWhileVisible } from "../utils/visibility";
 import { agentApi } from "../api/client";
 import type { AgentState, DeckConfig, Schema } from "../app/types";
 import { clone, reconcileCommittedConfig } from "../utils/config";
 
-export function useDeckConfig() {
+export function useDeckConfig(initialDraft?: DeckConfig | null) {
+  const pendingDraft = useRef(initialDraft);
   const [schema, setSchema] = useState<Schema | null>(null);
   const [config, setConfig] = useState<DeckConfig | null>(null);
   const [saved, setSaved] = useState<DeckConfig | null>(null);
@@ -17,37 +19,48 @@ export function useDeckConfig() {
   const revisionRef = useRef<number | null>(null);
   const catalogRevisionRef = useRef<number | null>(null);
   const editEpoch = useRef(0);
+  const appRequest = useRef(0);
 
   const load = useCallback(async () => {
     const epoch = ++editEpoch.current;
     setLoading(true);
     setError("");
     try {
-      const [nextSchema, result, nextStatus, nextApps] = await Promise.all([
+      // Start-menu discovery can take seconds. Never block the editor on it.
+      const request = ++appRequest.current;
+      void agentApi.apps().then(({ apps }) => {
+        if (request === appRequest.current) setApps(apps);
+      }).catch(() => { /* Manual targets still work without discovery. */ });
+      const [nextSchema, result, nextStatus] = await Promise.all([
         agentApi.schema(), agentApi.config(), agentApi.state().catch(() => null),
-        agentApi.apps().catch(() => ({ apps: [] })),
       ]);
       if (epoch !== editEpoch.current) return;
       result.config.features ||= Object.fromEntries(nextSchema.features.map((feature) => [feature.key, feature.enabled]));
       setSchema(nextSchema);
-      setConfig(clone(result.config));
-      setSaved(clone(result.config));
+      const draft = pendingDraft.current;
+      pendingDraft.current = null;
+      if (draft) dirtyRef.current = true;
+      setConfig(draft ?? clone(result.config));
+      setSaved(result.config);
       revisionRef.current = result.config.revision;
       setStatus(nextStatus);
       catalogRevisionRef.current = nextStatus?.catalog_revision ?? null;
-      setApps(nextApps.apps);
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
-    finally { setLoading(false); }
+    finally { if (epoch === editEpoch.current) setLoading(false); }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+    return () => { appRequest.current++; editEpoch.current++; };
+  }, [load]);
   const dirty = useMemo(() => Boolean(config && saved && JSON.stringify(config) !== JSON.stringify(saved)), [config, saved]);
   useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
   useEffect(() => {
     let refreshing = false;
+    let queued = false;
     let disposed = false;
     const refresh = async () => {
-      if (refreshing || disposed || document.hidden) return;
+      if (refreshing || disposed) return;
       refreshing = true;
       const epoch = editEpoch.current;
       const revision = revisionRef.current;
@@ -76,15 +89,23 @@ export function useDeckConfig() {
         if (!disposed) setStatus(null);
       } finally {
         refreshing = false;
+        if (queued && !disposed && editorVisible()) {
+          queued = false;
+          void refresh();
+        }
       }
     };
-    const timer = window.setInterval(() => { void refresh(); }, 4000);
-    const onVisibility = () => { if (!document.hidden) void refresh(); };
-    document.addEventListener("visibilitychange", onVisibility);
+    const onChanged = () => {
+      if (!editorVisible()) return;
+      if (refreshing) queued = true;
+      else void refresh();
+    };
+    window.addEventListener("decks-editor-changed", onChanged);
+    const stop = pollWhileVisible(refresh, window.decksDesktopControls ? 30000 : 4000, false);
     return () => {
       disposed = true;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("decks-editor-changed", onChanged);
+      stop();
     };
   }, []);
   const update = useCallback((recipe: (draft: DeckConfig) => void) => {

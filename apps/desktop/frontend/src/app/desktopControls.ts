@@ -1,7 +1,15 @@
 import type { StreamChatSettings, StreamChatView } from "../stream-chat/types";
+import type { DeckConfig } from "./types";
+
+export interface EditorResume {
+  draft: DeckConfig | null;
+  page: string;
+  slot: number | null;
+}
 
 /** Optional desktop-only controls installed by the Tauri entrypoint. */
 export interface DesktopControls {
+  registerCheckpoint?(provider: () => EditorResume | null): () => void;
   windowFrame?: {
     minimize(): Promise<void>;
     toggleMaximize(): Promise<void>;
