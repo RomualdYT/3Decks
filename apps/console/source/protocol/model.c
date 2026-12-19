@@ -98,6 +98,9 @@ DashboardMode model_dashboard_from_name(const char *name)
 	if (strcmp(name, "extension") == 0) {
 		return DASH_EXTENSION;
 	}
+	if (strncmp(name, "ext:", 4) == 0) {
+		return DASH_EXTENSION;
+	}
 	return DASH_AUTO;
 }
 

@@ -49,8 +49,10 @@ Une nouvelle console transmet `pair_code` avec le code local à six chiffres à
 la place du jeton. Un code valide est consommé et fournit un jeton individuel :
 
 ```json
-{"type":"hello.ok","protocol":1,"agent":"1.0.0","host":"3Decks","platform":"macos","token":"nouvel-identifiant-individuel"}
+{"type":"hello.ok","protocol":1,"page_activity":true,"agent":"1.0.0","host":"3Decks","platform":"macos","token":"nouvel-identifiant-individuel"}
 ```
+
+Si `hello.ok` contient `page_activity:true`, la console peut envoyer `{"type":"page.active","system_stats":false}` lorsque le tableau système disparaît et remettre `system_stats` à `true` à son retour. La valeur initiale est `true` à chaque connexion. Ce message ne demande aucune réponse. Lorsque l’éditeur est masqué et que toutes les consoles ont signalé `false`, les mesures CPU, réseau et mémoire passent à un intervalle de 15 secondes pour conserver un historique. Les anciennes consoles gardent la cadence normale.
 
 Le champ `token` n'est fourni qu'après appairage. L'ordinateur conserve son
 empreinte SHA-256 dans `paired-consoles.json`. La révocation ferme les connexions
@@ -155,9 +157,15 @@ demander l'ouverture d'une page, d'un panneau ou des réglages console.
 L’objet facultatif `stream_chat` de `state.update` contient `provider` (`twitch`),
 `channel`, `status`, `timestamps`, `compact` et au plus 20 `messages`. Un message
 contient `id` (64 octets UTF-8), `user_id` (32), `author` (48), `text` (256),
-`color` (`#RRGGBB`), `time` (`HH:MM`, UTC) et `badges` (jusqu’à trois objets : `token` positif sur 31 bits, `title` et URL `image` du CDN officiel). Cet objet
-remplace l’historique précédent, y compris ses suppressions. Aucun identifiant
+`color` (`#RRGGBB`), `time` (`HH:MM`, UTC) et `badges` (jusqu’à trois objets : `token` positif sur 31 bits, `title` et URL `image` du CDN officiel). Aucun identifiant
 d’authentification n’y figure. Le mode d’écran est `stream_chat`.
+
+Par défaut, chaque objet `stream_chat` remplace l’historique. Une console qui accepte
+les ajouts peut envoyer `"chat_append":true` dans `hello`. Si le bureau répond avec
+`stream_chat.append:true`, ajouter les nouveaux messages dans l’ordre et conserver
+les 20 derniers. Un tableau vide conserve les messages. Si `stream_chat` est absent,
+le chat reste inchangé. Le premier état, les resynchronisations complètes, un changement
+de chaîne ou une suppression qui rompt la continuité renvoient l’historique complet.
 
 ### Images des badges Twitch
 

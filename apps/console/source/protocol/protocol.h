@@ -61,6 +61,7 @@ typedef struct {
 
 	/* MSG_HELLO_OK, uniquement après consommation d'un code court. */
 	char paired_token[LEN_PAIRING_TOKEN];
+	bool page_activity; /**< L'agent accepte le message optionnel page.active. */
 
 	/* MSG_PONG */
 	int ping_id;
@@ -104,6 +105,7 @@ int protocol_encode_config_request(char *dest, size_t dest_size, int id);
 
 /** Construit un message `ping`. */
 int protocol_encode_ping(char *dest, size_t dest_size, int id);
+int protocol_encode_page_activity(char *dest, size_t dest_size, bool system_stats);
 
 /**
  * Construit un message `value.set`.

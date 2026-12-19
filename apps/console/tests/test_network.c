@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,9 @@ static int connect_peer(int listener, int port)
      * server reads complete frames synchronously; Linux does not inherit it. */
     int flags = fcntl(peer, F_GETFL, 0);
     assert(flags >= 0 && fcntl(peer, F_SETFL, flags & ~O_NONBLOCK) == 0);
+    /* Match the desktop transport so delayed ACKs cannot stall a short test loop. */
+    const int nodelay = 1;
+    assert(setsockopt(peer, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) == 0);
     return peer;
 }
 static void send_payload(int peer, const char *payload, size_t size)
@@ -72,7 +76,7 @@ static void notification(int peer, int sequence, const char *event)
     for (int i = 0; i < 10000 && app.state.notification_total != sequence; i++) app_pump_network(&app);
     assert(app.state.notification_total == sequence);
 }
-static void read_hello(int peer, char *payload, size_t capacity)
+static void read_frame(int peer, char *payload, size_t capacity)
 {
     unsigned char header[4];
     assert(recv(peer, header, sizeof(header), MSG_WAITALL) == (ssize_t)sizeof(header));
@@ -94,7 +98,7 @@ static void test_pairing_reconnect(void)
     strcpy(app.pair_code, "123456");
     int peer = connect_peer(listener, port);
     app_pump_network(&app); net_poll();
-    read_hello(peer, received, sizeof(received));
+    read_frame(peer, received, sizeof(received));
     assert(json_get_string(&pairing_doc, json_root(&pairing_doc), "pair_code", code, sizeof(code)));
     assert(!strcmp(code, "123456"));
     snprintf(reply, sizeof(reply), "{\"type\":\"hello.ok\",\"token\":\"%s\"}", issued);
@@ -115,16 +119,33 @@ static void test_pairing_reconnect(void)
     app_force_reconnect(&app); close(peer);
     peer = connect_peer(listener, port);
     app_pump_network(&app); net_poll();
-    read_hello(peer, received, sizeof(received));
+    read_frame(peer, received, sizeof(received));
     assert(json_get_string(&pairing_doc, json_root(&pairing_doc), "token", token, sizeof(token)));
     bool accepted = !strcmp(issued, token);
     const char *response = accepted
-        ? "{\"type\":\"hello.ok\"}"
+        ? "{\"type\":\"hello.ok\",\"page_activity\":true}"
         : "{\"type\":\"hello.error\",\"code\":\"pairing_required\"}";
     send_payload(peer, response, strlen(response));
     for (int i = 0; i < 10000 && !app.handshake_ok && !app.pairing_requested; i++) app_pump_network(&app);
     assert(!app.pairing_requested && app.handshake_ok);
     assert(accepted && !strcmp(app.settings.token, issued));
+    assert(app.page_activity);
+    app.config_received = true;
+    app.config.page_count = 1;
+    app.config.pages[0].used = true;
+    app.current_page = 0;
+    app.config.pages[0].dashboard = DASH_FRAME;
+    app_pump_network(&app); net_poll();
+    assert(!app.reported_system_dashboard);
+    read_frame(peer, received, sizeof(received));
+    assert(!strcmp(received, "{\"type\":\"page.active\",\"system_stats\":false}"));
+    app_pump_network(&app); net_poll();
+    assert(recv(peer, received, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    app.config.pages[0].dashboard = DASH_SYSTEM;
+    app_pump_network(&app); net_poll();
+    assert(app.reported_system_dashboard);
+    read_frame(peer, received, sizeof(received));
+    assert(!strcmp(received, "{\"type\":\"page.active\",\"system_stats\":true}"));
     sounds = test_sound_count[SOUND_CONNECT];
     notification(peer, 6, event);
     assert(test_sound_count[SOUND_CONNECT] == sounds);

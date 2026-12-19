@@ -223,6 +223,9 @@ static void handle_hello_ok(App *app, const IncomingMessage *message)
 {
 	const bool was_online = app->handshake_ok;
 	app->handshake_ok = true;
+	app->page_activity = message->page_activity;
+	/* Sans indication, l'agent conserve la cadence normale. */
+	app->reported_system_dashboard = true;
 	app->link = LINK_ONLINE;
 	app->reconnect_attempt = 0;
 	app->link_error[0] = '\0';
@@ -308,6 +311,19 @@ static void check_heartbeat(App *app)
 	}
 }
 
+static void report_dashboard(App *app)
+{
+	if (!app->handshake_ok || !app->config_received || !app->page_activity) return;
+	const bool visible = app_effective_dashboard(app) == DASH_SYSTEM;
+	if (visible == app->reported_system_dashboard) return;
+	char payload[64];
+	const int written = protocol_encode_page_activity(payload, sizeof(payload), visible);
+	if (written > 0 && (size_t)written < sizeof(payload) &&
+	    net_send(payload, (size_t)written)) {
+		app->reported_system_dashboard = visible;
+	}
+}
+
 void app_pump_network(App *app)
 {
 	net_poll();
@@ -358,7 +374,10 @@ void app_pump_network(App *app)
 		handle_message(app, &message);
 		if (net_state() != NET_CONNECTED) break;
 	}
-	if (net_state() == NET_CONNECTED) check_heartbeat(app);
+	if (net_state() == NET_CONNECTED) {
+		check_heartbeat(app);
+		report_dashboard(app);
+	}
 }
 
 void app_network_update(App *app)

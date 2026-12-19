@@ -545,6 +545,7 @@ bool protocol_decode(const char *json, size_t length, IncomingMessage *out,
 
 	if (strcmp(type, "hello.ok") == 0) {
 		out->kind = MSG_HELLO_OK;
+		out->page_activity = json_get_bool(&s_doc, root, "page_activity", false);
 		json_get_string(&s_doc, root, "host", state->host, sizeof(state->host));
 		json_get_string(&s_doc, root, "token", out->paired_token,
 		                sizeof(out->paired_token));
@@ -707,7 +708,7 @@ int protocol_encode_hello(char *dest, size_t dest_size, const char *device,
 	 */
 	if (safe_pair_code[0] != '\0') {
 		return snprintf(dest, dest_size,
-		                "{\"type\":\"hello\",\"protocol\":%d,\"device\":\"%s\""
+		                "{\"type\":\"hello\",\"protocol\":%d,\"chat_append\":true,\"device\":\"%s\""
 		                ",\"pair_code\":\"%s\",\"language\":\"%s\"}",
 		                PROTOCOL_VERSION, safe_device, safe_pair_code,
 		                safe_language);
@@ -715,13 +716,13 @@ int protocol_encode_hello(char *dest, size_t dest_size, const char *device,
 
 	if (safe_token[0] == '\0') {
 		return snprintf(dest, dest_size,
-		                "{\"type\":\"hello\",\"protocol\":%d,\"device\":\"%s\""
+		                "{\"type\":\"hello\",\"protocol\":%d,\"chat_append\":true,\"device\":\"%s\""
 		                ",\"language\":\"%s\"}",
 		                PROTOCOL_VERSION, safe_device, safe_language);
 	}
 
 	return snprintf(dest, dest_size,
-	                "{\"type\":\"hello\",\"protocol\":%d,\"device\":\"%s\""
+	                "{\"type\":\"hello\",\"protocol\":%d,\"chat_append\":true,\"device\":\"%s\""
 	                ",\"token\":\"%s\",\"language\":\"%s\"}",
 	                PROTOCOL_VERSION, safe_device, safe_token, safe_language);
 }
@@ -749,6 +750,12 @@ int protocol_encode_config_request(char *dest, size_t dest_size, int id)
 int protocol_encode_ping(char *dest, size_t dest_size, int id)
 {
 	return snprintf(dest, dest_size, "{\"type\":\"ping\",\"id\":%d}", id);
+}
+
+int protocol_encode_page_activity(char *dest, size_t dest_size, bool system_stats)
+{
+	return snprintf(dest, dest_size, "{\"type\":\"page.active\",\"system_stats\":%s}",
+	                system_stats ? "true" : "false");
 }
 
 int protocol_encode_value(char *dest, size_t dest_size, int id,

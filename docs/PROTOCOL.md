@@ -43,8 +43,10 @@ For pairing, use `pair_code` with the six-digit code shown locally instead of a 
 A valid code is consumed once. The response supplies a new individual credential for the console to store:
 
 ```json
-{"type":"hello.ok","protocol":1,"agent":"1.0.0","host":"Office Mac","platform":"macos","token":"new-individual-credential"}
+{"type":"hello.ok","protocol":1,"page_activity":true,"agent":"1.0.0","host":"Office Mac","platform":"macos","token":"new-individual-credential"}
 ```
+
+If `hello.ok` advertises `page_activity:true`, a console may send `{"type":"page.active","system_stats":false}` when the system dashboard is hidden and set `system_stats` to `true` when it returns. Each connection starts at `true`. No response is required. When the editor is hidden and all consoles report `false`, CPU, network and memory sampling slows to a 15-second interval to retain history. Older clients keep the normal rate.
 
 `token` is included after pairing, not on a normal credential-based handshake. The agent keeps only the credential's SHA-256 digest in `paired-consoles.json`. Individual revocation closes matching connections.
 
@@ -115,9 +117,15 @@ Performance keys include `cpu`, `memory`, `memory_used_mb`, `memory_total_mb`, `
 The optional `stream_chat` object in `state.update` contains `provider` (`twitch`),
 `channel`, `status`, `timestamps`, `compact`, and at most 20 `messages`. Each message
 contains `id` (64 UTF-8 bytes), `user_id` (32), `author` (48), `text` (256), `color`
-(`#RRGGBB`), `time` (`HH:MM`, UTC), and `badges` (up to three objects with positive 31-bit `token`, `title` and official CDN `image` URL). This object replaces
-the previous chat history, including removals. Authentication material is never
+(`#RRGGBB`), `time` (`HH:MM`, UTC), and `badges` (up to three objects with positive 31-bit `token`, `title` and official CDN `image` URL). Authentication material is never
 included. Readers select `stream_chat` as their page dashboard.
+
+Each `stream_chat` object replaces the history by default. A console can opt in to
+incremental updates with `"chat_append":true` in `hello`. When the server sets
+`stream_chat.append:true`, append messages in order and retain the latest 20.
+An empty array then preserves all messages. An absent `stream_chat` leaves chat
+unchanged. The first state, full resyncs, channel changes and deletions that break
+the sequence all send replacement histories.
 
 ### Twitch badge images
 

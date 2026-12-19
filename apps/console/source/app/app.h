@@ -100,6 +100,8 @@ typedef struct {
 	bool hello_sent;
 	bool handshake_ok;
 	bool config_received;
+	bool page_activity;
+	bool reported_system_dashboard;
 	/** Code court saisi, effacé dès que l'agent renvoie le jeton durable. */
 	char pair_code[8];
 	/** Demande à l'assistant d'ouvrir la saisie du code d'appairage. */
