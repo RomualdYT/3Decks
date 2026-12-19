@@ -1,5 +1,5 @@
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::Mutex;
 
@@ -269,63 +269,83 @@ pub async fn seek_media(seconds: u64) -> Result<&'static str, String> {
     }
 }
 
-pub struct SystemSnapshot {
-    pub state: Value,
-    pub artwork_key: Option<String>,
-    pub artwork_bytes: Option<std::sync::Arc<[u8]>>,
+#[derive(Default, serde::Serialize)]
+pub struct SystemState {
+    volume: Option<u8>,
+    muted: Option<bool>,
+    mic_muted: Option<bool>,
+    app_volume: Option<u8>,
+    media: Option<Value>,
 }
 
-pub async fn state_snapshot(include_media: bool, include_artwork: bool) -> SystemSnapshot {
+impl SystemState {
+    pub fn into_value(self) -> Value {
+        let mut state = serde_json::to_value(self).expect("system state is JSON serializable");
+        state["type"] = json!("state.update");
+        state
+    }
+}
+
+#[derive(Default)]
+pub struct SystemSnapshot {
+    pub state: SystemState,
+    pub artwork_key: Option<String>,
+    pub artwork_bytes: Option<std::sync::Arc<[u8]>>,
+    pub devices_changed: bool,
+}
+
+pub async fn state_snapshot(
+    #[cfg(target_os = "windows")] monitor: &super::windows::monitor::Monitor,
+    include_media: bool,
+    include_artwork: bool,
+) -> SystemSnapshot {
+    let mut snapshot = SystemSnapshot::default();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        #[cfg(target_os = "macos")]
-        use super::macos::media as native_media;
         #[cfg(target_os = "windows")]
-        use super::windows::media as native_media;
-
+        let (output, input, media) = match monitor.read(include_media, include_artwork).await {
+            Some(sample) => {
+                snapshot.devices_changed = sample.devices_changed;
+                (sample.output, sample.input, sample.media)
+            }
+            None => {
+                let (output, input) =
+                    tokio::join!(super::audio::output_state(), super::audio::input_volume());
+                (
+                    output,
+                    input,
+                    Err("Windows media monitor unavailable".to_owned()),
+                )
+            }
+        };
+        #[cfg(target_os = "macos")]
         let (output, input, media) = tokio::join!(
             super::audio::output_state(),
             super::audio::input_volume(),
             async {
                 if include_media {
-                    native_media::snapshot(include_artwork).await
+                    super::macos::media::snapshot(include_artwork).await
                 } else {
                     Ok(None)
                 }
             }
         );
-        let mut state = json!({"type":"state.update","volume":null,"muted":null,"mic_muted":null,"media":null,"app_volume":null});
         report_media_error(media.as_ref().err().map(String::as_str));
         if let Ok((volume, muted)) = output {
-            state["volume"] = json!(volume);
-            state["muted"] = json!(muted);
+            snapshot.state.volume = Some(volume);
+            snapshot.state.muted = Some(muted);
         }
-        if let Ok(input) = input {
-            state["mic_muted"] = json!(input == 0);
+        snapshot.state.mic_muted = input.ok().map(|level| level == 0);
+        if let Ok(Some(player)) = media {
+            snapshot.state.app_volume = player.app_volume;
+            snapshot.state.media = Some(player.media);
+            snapshot.artwork_key = player.artwork_key;
+            snapshot.artwork_bytes = player.artwork;
         }
-        let mut artwork_key = None;
-        let mut artwork_bytes = None;
-        if let Ok(Some(snapshot)) = media {
-            state["app_volume"] = json!(snapshot.app_volume);
-            state["media"] = snapshot.media;
-            artwork_key = snapshot.artwork_key;
-            artwork_bytes = snapshot.artwork;
-        }
-        return SystemSnapshot {
-            state,
-            artwork_key,
-            artwork_bytes,
-        };
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (include_media, include_artwork);
-        SystemSnapshot {
-            state: json!({"type":"state.update","volume":null,"muted":null,"mic_muted":null,"media":null,"app_volume":null}),
-            artwork_key: None,
-            artwork_bytes: None,
-        }
-    }
+    let _ = (include_media, include_artwork);
+    snapshot
 }
 
 async fn media_command(command: &str) -> Result<&'static str, String> {

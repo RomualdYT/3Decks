@@ -7,7 +7,7 @@ type PairingState = AgentState["pairing"];
 
 const TOKEN_KEY = "deck3ds.token";
 
-export class AgentApiError extends Error {
+class AgentApiError extends Error {
   constructor(message: string, public status: number, public code: string, public requestId: string) {
     super(message);
     this.name = "AgentApiError";
@@ -51,8 +51,6 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
 
 export const agentApi = {
   artwork: (signal: AbortSignal) => request<Blob | null>("GET", "/api/artwork", undefined, signal, true),
-  health: () => request<components["schemas"]["Health"]>("GET", "/api/health"),
-  validate: (config: DeckConfig) => request<components["schemas"]["ValidationResult"]>("POST", "/api/config/validate", config),
   extensions: () => request<ExtensionCatalog>("GET", "/api/extensions"),
   manageExtension: (body: ExtensionRequest) => request<components["schemas"]["OperationResult"]>("POST", "/api/extensions", body),
   schema: () => request<Schema>("GET", "/api/schema"),

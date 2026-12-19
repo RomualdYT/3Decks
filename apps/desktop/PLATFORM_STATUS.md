@@ -13,7 +13,7 @@ Release qualification should record the actual tested versions and hardware.
 | Artwork | Native media provider and shared Rust conversion | GSMTC thumbnail and shared Rust conversion | No native media provider |
 | Online lyrics | Optional LRCLIB lookup from media metadata | Same shared lookup from GSMTC metadata | No native media provider |
 | Audio outputs | List and direct selection through CoreAudio | List/default output; change it through Windows Sound settings | Not implemented |
-| Launch/quit apps, paths and URLs | NSWorkspace/NSRunningApplication | Installed apps via Get-StartApps; ShellExecuteW by name/AppID, path or protocol; graceful WM_CLOSE for running apps | Not implemented |
+| Launch/quit apps, paths and URLs | NSWorkspace/NSRunningApplication | Installed apps via the native Shell AppsFolder, ShellExecuteW by name/AppID, path or protocol; graceful WM_CLOSE for running apps | Not implemented |
 | Keyboard shortcuts and lock | Quartz and system shortcut | SendInput and LockWorkStation | Not implemented |
 | Windows and focus | CoreGraphics and Accessibility | EnumWindows and SetForegroundWindow | Not implemented |
 | Other apps' notifications | Read-only usernoted SQLite access; Full Disk Access may be needed | UserNotificationListener requires compatible package identity and consent; unavailable in the direct installer | Not implemented |
@@ -52,8 +52,9 @@ were observed. Chrome, Microsoft Store Calculator and Notepad launched correctly
 
 Windows app discovery found 185 entries on this PC. Targets remain editable,
 and the file picker also supports executables and shortcuts absent from Start.
-Discovery uses PowerShell without a profile, an eight-second timeout and a
-60-second cache; manual targets remain usable when discovery is blocked.
+The Shell enumerates AppsFolder on demand with a 60-second cache. After
+eight seconds the caller falls back to the last catalog. Explicit paths and
+protocols bypass discovery.
 Action failures are now written to the persistent diagnostic journal.
 
 In the measured release session, aggregate private memory was approximately

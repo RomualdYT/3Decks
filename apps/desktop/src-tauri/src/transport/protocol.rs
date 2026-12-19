@@ -25,6 +25,17 @@ pub async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Value, String>
     Ok(value)
 }
 
+/// Keep the in-flight read_exact future alive across select! iterations.
+/// Dropping it on an outgoing update would discard a partial header or body.
+pub fn frames<R: AsyncRead + Unpin>(
+    reader: R,
+) -> impl futures_util::Stream<Item = Result<Value, String>> {
+    futures_util::stream::unfold(reader, |mut socket| async move {
+        let message = read(&mut socket).await;
+        Some((message, socket))
+    })
+}
+
 pub async fn write<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<(), String> {
     if !value.is_object() {
         return Err("3DS message must be a JSON object".into());
@@ -76,6 +87,29 @@ mod tests {
         let (mut sender, mut receiver) = tokio::io::duplex(128);
         write(&mut sender, &expected).await.unwrap();
         assert_eq!(read(&mut receiver).await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn outgoing_updates_do_not_discard_partial_reads() {
+        use futures_util::{StreamExt, pin_mut};
+        let (mut sender, receiver) = tokio::io::duplex(128);
+        let incoming = frames(receiver);
+        pin_mut!(incoming);
+        let expected = json!({"type": "ping", "id": 7});
+        let payload = serde_json::to_vec(&expected).unwrap();
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend(payload);
+        for chunk in [&frame[..2], &frame[2..6]] {
+            sender.write_all(chunk).await.unwrap();
+            tokio::select! {
+                biased;
+                _ = incoming.next() => panic!("incomplete frame"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        sender.write_all(&frame[6..]).await.unwrap();
+        drop(sender);
+        assert_eq!(incoming.next().await.unwrap().unwrap(), expected);
     }
 
     #[tokio::test]

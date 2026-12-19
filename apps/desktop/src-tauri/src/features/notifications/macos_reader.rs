@@ -196,13 +196,13 @@ mod tests {
             status: status(false, true, ""),
         };
         assert_eq!(reader.read(true).count, 0);
-        let failure = reader.status();
+        let failure = &reader.status;
         assert_eq!(failure["access"], "Unavailable");
         assert_eq!(failure["settings_action"], "");
         assert!(failure["error"].as_str().unwrap().contains("no such table"));
         std::fs::remove_file(path).unwrap();
         assert_eq!(reader.read(true).count, 0);
-        assert_eq!(reader.status()["settings_action"], "");
+        assert_eq!(reader.status["settings_action"], "");
     }
 
     #[test]
@@ -236,7 +236,7 @@ mod tests {
         let first = reader.read(true);
         assert_eq!(first.count, 1);
         assert!(first.newest.is_none());
-        assert!(reader.available());
+        assert_eq!(reader.status["available"], true);
         connection
             .execute(
                 "INSERT INTO record VALUES (1, ?1, ?2)",

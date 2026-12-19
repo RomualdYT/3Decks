@@ -1,40 +1,29 @@
 //! System media sessions through Windows Runtime's GSMTC API.
-//!
-//! WinRT work is isolated on Tokio's blocking pool because its operations are
-//! synchronous at this boundary. The public surface only returns owned Rust
-//! data; Windows COM objects never leak into shared application code.
+//! The device thread owns subscriptions. Independent commands run on the blocking pool.
 
-use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use super::{apartment::WinRtApartment, monitor::Signal};
+use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Notify;
+use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 const MAX_ARTWORK_BYTES: u64 = 4 * 1024 * 1024;
 const TICKS_PER_SECOND: i64 = 10_000_000;
 const NO_ACTIVE_SESSION: &str = "No controllable media session is active";
+const RECONCILE: Duration = Duration::from_secs(15);
+const NO_TITLE: &str = "The active media session has no track title";
 
-static ARTWORK_CACHE: Mutex<Option<(String, Arc<[u8]>)>> = Mutex::new(None);
-
-struct WinRtApartment;
-
-impl WinRtApartment {
-    fn enter() -> Result<Self, String> {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|error| error.to_string())?;
-        Ok(Self)
-    }
-}
-
-impl Drop for WinRtApartment {
-    fn drop(&mut self) {
-        unsafe { RoUninitialize() };
-    }
-}
-
+#[derive(Clone)]
 pub struct MediaSnapshot {
+    source: String,
     pub media: Value,
     pub app_volume: Option<u8>,
     pub artwork_key: Option<String>,
@@ -69,13 +58,7 @@ fn source_label(app_id: &str) -> String {
 
 fn read_thumbnail(
     properties: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
-    key: &str,
 ) -> Result<Option<Arc<[u8]>>, String> {
-    if let Some((cached_key, bytes)) = ARTWORK_CACHE.lock().unwrap().as_ref() {
-        if cached_key == key {
-            return Ok(Some(bytes.clone()));
-        }
-    }
     let Ok(reference) = properties.Thumbnail() else {
         return Ok(None);
     };
@@ -105,14 +88,13 @@ fn read_thumbnail(
         .ReadBytes(&mut bytes)
         .map_err(|error| error.to_string())?;
     let _ = reader.Close();
-    let bytes: Arc<[u8]> = bytes.into();
-    *ARTWORK_CACHE.lock().unwrap() = Some((key.to_owned(), bytes.clone()));
-    Ok(Some(bytes))
+    Ok(Some(bytes.into()))
 }
 
 fn inspect_session(
     session: &GlobalSystemMediaTransportControlsSession,
     include_artwork: bool,
+    previous: Option<&MediaSnapshot>,
 ) -> Result<MediaSnapshot, String> {
     let properties = session
         .TryGetMediaPropertiesAsync()
@@ -124,7 +106,7 @@ fn inspect_session(
         .map_err(|error| error.to_string())?
         .to_string();
     if title.trim().is_empty() {
-        return Err("The active media session has no track title".into());
+        return Err(NO_TITLE.into());
     }
     let artist = properties
         .Artist()
@@ -138,9 +120,35 @@ fn inspect_session(
         .SourceAppUserModelId()
         .map(|value| value.to_string())
         .unwrap_or_default();
-    let app_volume = super::audio_sessions::volume_for_source(&app_id)
-        .ok()
-        .flatten();
+    let mut media = json!({
+        "app": source_label(&app_id),
+        "title": title,
+        "artist": artist,
+        "album": album
+    });
+    update_playback(session, &mut media)?;
+    let artwork_key = format!("{}\0{}\0{}\0{}", app_id, title, artist, album);
+    let artwork = if include_artwork {
+        previous
+            .filter(|snapshot| snapshot.artwork_key.as_ref() == Some(&artwork_key))
+            .and_then(|snapshot| snapshot.artwork.clone())
+            .or_else(|| read_thumbnail(&properties).ok().flatten())
+    } else {
+        None
+    };
+    Ok(MediaSnapshot {
+        media,
+        source: app_id,
+        app_volume: None,
+        artwork_key: artwork.as_ref().map(|_| artwork_key),
+        artwork,
+    })
+}
+
+fn update_playback(
+    session: &GlobalSystemMediaTransportControlsSession,
+    media: &mut Value,
+) -> Result<(), String> {
     let playback = session
         .GetPlaybackInfo()
         .map_err(|error| error.to_string())?;
@@ -164,57 +172,247 @@ fn inspect_session(
     let controls = playback.Controls().map_err(|error| error.to_string())?;
     let seekable = controls.IsPlaybackPositionEnabled().unwrap_or(false);
 
-    let mut media = json!({
-        "app": source_label(&app_id),
-        "playing": is_playing,
-        "title": title,
-        "artist": artist,
-        "album": album
-    });
+    media["playing"] = json!(is_playing);
     if duration > 0 {
         media["duration"] = json!(duration);
         media["seekable"] = json!(seekable);
         media["position"] = json!(position.min(duration));
+    } else if let Some(fields) = media.as_object_mut() {
+        fields.remove("duration");
+        fields.remove("position");
+        fields.remove("seekable");
     }
-    let artwork_key = format!("{}\0{}\0{}\0{}", app_id, title, artist, album);
-    let artwork = if include_artwork {
-        read_thumbnail(&properties, &artwork_key).ok().flatten()
-    } else {
-        None
-    };
-    Ok(MediaSnapshot {
-        media,
-        app_volume,
-        artwork_key: artwork.as_ref().map(|_| artwork_key),
-        artwork,
-    })
+    Ok(())
 }
 
 fn with_session<T>(
     operation: impl FnOnce(&GlobalSystemMediaTransportControlsSession) -> Result<T, String>,
 ) -> Result<T, String> {
     let _apartment = WinRtApartment::enter()?;
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .map_err(|error| error.to_string())?
-        .join()
-        .map_err(|error| error.to_string())?;
+    let manager = request_manager()?;
     let session = manager
         .GetCurrentSession()
         .map_err(|_| NO_ACTIVE_SESSION.to_owned())?;
     operation(&session)
 }
 
-pub async fn snapshot(include_artwork: bool) -> Result<Option<MediaSnapshot>, String> {
-    tokio::task::spawn_blocking(move || {
-        match with_session(|session| inspect_session(session, include_artwork)) {
-            Ok(snapshot) => Ok(Some(snapshot)),
-            Err(error) if error == NO_ACTIVE_SESSION => Ok(None),
-            Err(error) if error == "The active media session has no track title" => Ok(None),
-            Err(error) => Err(error),
+fn request_manager() -> Result<GlobalSystemMediaTransportControlsSessionManager, String> {
+    GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        .and_then(|op| op.join())
+        .map_err(|error| error.to_string())
+}
+
+struct Session {
+    player: GlobalSystemMediaTransportControlsSession,
+    playback: Option<i64>,
+    metadata: Option<i64>,
+    timeline: Option<i64>,
+}
+
+impl Session {
+    fn subscribe(
+        player: GlobalSystemMediaTransportControlsSession,
+        changed: &Signal,
+        track: &Signal,
+    ) -> Self {
+        let signal = changed.clone();
+        let playback = player
+            .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                signal.mark();
+                Ok(())
+            }))
+            .ok();
+        let signal = track.clone();
+        let metadata = player
+            .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                signal.mark();
+                Ok(())
+            }))
+            .ok();
+        let signal = changed.clone();
+        let timeline = player
+            .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                signal.mark();
+                Ok(())
+            }))
+            .ok();
+        Self {
+            player,
+            playback,
+            metadata,
+            timeline,
         }
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(token) = self.playback {
+            let _ = self.player.RemovePlaybackInfoChanged(token);
+        }
+        if let Some(token) = self.metadata {
+            let _ = self.player.RemoveMediaPropertiesChanged(token);
+        }
+        if let Some(token) = self.timeline {
+            let _ = self.player.RemoveTimelinePropertiesChanged(token);
+        }
+    }
+}
+
+struct Manager {
+    inner: GlobalSystemMediaTransportControlsSessionManager,
+    token: Option<i64>,
+}
+
+impl Manager {
+    fn subscribe(signal: Signal) -> Result<Self, String> {
+        let inner = request_manager()?;
+        let token = inner
+            .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                signal.mark();
+                Ok(())
+            }))
+            .ok();
+        Ok(Self { inner, token })
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        if let Some(token) = self.token {
+            let _ = self.inner.RemoveCurrentSessionChanged(token);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    updated: Option<Instant>,
+    playback_updated: Option<Instant>,
+    artwork: bool,
+    snapshot: Option<MediaSnapshot>,
+}
+
+pub(super) struct Monitor {
+    manager: Option<Manager>,
+    session: Option<Session>,
+    switched: Signal,
+    track: Signal,
+    changed: Signal,
+    checked: Option<Instant>,
+    cache: Cache,
+    volume: super::audio_sessions::Monitor,
+}
+
+impl Monitor {
+    pub fn new(wake: &Arc<Notify>) -> Self {
+        Self {
+            manager: None,
+            session: None,
+            checked: None,
+            switched: Signal::new(wake),
+            track: Signal::new(wake),
+            changed: Signal::new(wake),
+            cache: Cache::default(),
+            volume: super::audio_sessions::Monitor::new(wake),
+        }
+    }
+
+    pub fn read(&mut self, artwork: bool, force: bool) -> Result<Option<MediaSnapshot>, String> {
+        let mut result = self.read_player(artwork, force);
+        if let Ok(Some(player)) = &mut result {
+            player.app_volume = self.volume.read(&player.source, force);
+        } else {
+            self.volume.reset();
+        }
+        result
+    }
+
+    fn read_player(&mut self, artwork: bool, force: bool) -> Result<Option<MediaSnapshot>, String> {
+        let switched = self.switched.take();
+        let changed = self.changed.take();
+        let track = self.track.take();
+        let interval = if self.manager.as_ref().is_some_and(|m| m.token.is_some()) {
+            RECONCILE
+        } else {
+            Duration::from_secs(2)
+        };
+        let check = switched || force || self.checked.is_none_or(|t| t.elapsed() >= interval);
+        if check {
+            self.checked = Some(Instant::now());
+            if self.manager.is_none() {
+                self.manager = Some(Manager::subscribe(self.switched.clone())?);
+            }
+            let current = self
+                .manager
+                .as_ref()
+                .unwrap()
+                .inner
+                .GetCurrentSession()
+                .ok();
+            if switched || self.session.as_ref().map(|s| &s.player) != current.as_ref() {
+                self.session =
+                    current.map(|player| Session::subscribe(player, &self.changed, &self.track));
+                self.cache = Cache::default();
+            }
+        }
+        let Some(session) = &self.session else {
+            return Ok(None);
+        };
+        // Reconcile missing metadata events sooner for players without a subscription.
+        let metadata_ttl = if session.metadata.is_some() {
+            RECONCILE
+        } else {
+            Duration::from_secs(2)
+        };
+        if !check
+            && !track
+            && artwork == self.cache.artwork
+            && self
+                .cache
+                .updated
+                .is_some_and(|t| t.elapsed() < metadata_ttl)
+        {
+            // Timeline ticks do not require new artwork, metadata or a WASAPI session scan.
+            if let Some(snapshot) = self.cache.snapshot.as_mut() {
+                // Some players accept subscriptions but send no periodic position events.
+                let reconcile = snapshot.media["playing"] == true
+                    || session.timeline.is_none()
+                    || session.playback.is_none();
+                let due = self
+                    .cache
+                    .playback_updated
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                if changed || (reconcile && due) {
+                    if let Err(error) = update_playback(&session.player, &mut snapshot.media) {
+                        self.checked = None;
+                        return Err(error);
+                    }
+                    self.cache.playback_updated = Some(Instant::now());
+                }
+            }
+            return Ok(self.cache.snapshot.clone());
+        }
+        let snapshot = match inspect_session(&session.player, artwork, self.cache.snapshot.as_ref())
+        {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) if error == NO_TITLE => None,
+            Err(error) => {
+                self.session = None;
+                self.manager = None;
+                self.checked = None;
+                self.cache = Cache::default();
+                return Err(error);
+            }
+        };
+        self.cache = Cache {
+            updated: Some(Instant::now()),
+            playback_updated: Some(Instant::now()),
+            artwork,
+            snapshot: snapshot.clone(),
+        };
+        Ok(snapshot)
+    }
 }
 
 pub async fn active_source_app_id() -> Result<Option<String>, String> {

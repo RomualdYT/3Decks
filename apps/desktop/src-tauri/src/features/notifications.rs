@@ -12,9 +12,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{Notify, watch};
 
 const MAX_NOTIFICATIONS: usize = 8;
 const MAX_PAYLOAD_NOTIFICATIONS: usize = 4;
+const NOTIFICATION_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) fn event_id(key: &str) -> String {
     hex::encode(&Sha256::digest(key.as_bytes())[..16])
@@ -53,24 +59,27 @@ impl RecentNotifications {
     }
 }
 
+#[derive(Clone, Default)]
 pub struct NotificationUpdate {
     pub notifications: Vec<Value>,
     pub newest: Option<Value>,
     pub count: usize,
 }
 
-pub struct NotificationReader {
+struct NotificationReader {
     #[cfg(target_os = "macos")]
     path: PathBuf,
     #[cfg(target_os = "macos")]
     recent: RecentNotifications,
     #[cfg(target_os = "windows")]
     history: windows_history::History,
+    #[cfg(target_os = "windows")]
+    subscription: Option<crate::platform::windows::notifications::Subscription>,
     status: Value,
 }
 
 impl NotificationReader {
-    pub fn new(data_directory: &std::path::Path) -> Self {
+    fn new(data_directory: &std::path::Path) -> Self {
         #[cfg(target_os = "macos")]
         {
             let _ = data_directory;
@@ -111,22 +120,11 @@ impl NotificationReader {
             Self {
                 #[cfg(target_os = "windows")]
                 history,
+                #[cfg(target_os = "windows")]
+                subscription: None,
                 status,
             }
         }
-    }
-
-    pub fn status(&self) -> Value {
-        self.status.clone()
-    }
-
-    #[cfg(target_os = "windows")]
-    pub fn set_status(&mut self, status: Value) {
-        self.status = status;
-    }
-
-    pub fn available(&self) -> bool {
-        self.status["available"].as_bool() == Some(true)
     }
 
     #[cfg(target_os = "macos")]
@@ -141,12 +139,8 @@ impl NotificationReader {
         }
     }
 
-    pub fn read(&mut self, enabled: bool) -> NotificationUpdate {
-        let empty = || NotificationUpdate {
-            notifications: Vec::new(),
-            newest: None,
-            count: 0,
-        };
+    fn read(&mut self, enabled: bool) -> NotificationUpdate {
+        let empty = NotificationUpdate::default;
         if !enabled {
             #[cfg(target_os = "macos")]
             {
@@ -262,6 +256,193 @@ impl NotificationReader {
                 empty()
             }
         }
+    }
+}
+
+// Only the worker touches WinRT, SQLite or the macOS notification database.
+// Readers never wait for provider I/O, including during a console handshake.
+#[derive(Default)]
+struct Published {
+    status: Value,
+    update: NotificationUpdate,
+}
+
+impl Published {
+    fn snapshot(&mut self, announce: bool) -> NotificationUpdate {
+        let mut update = self.update.clone();
+        if announce {
+            self.update.newest = None;
+        } else {
+            update.newest = None;
+        }
+        update
+    }
+}
+
+pub struct NotificationFeed {
+    published: Arc<Mutex<Published>>,
+    enabled: watch::Sender<bool>,
+}
+
+impl NotificationFeed {
+    pub fn start(
+        path: &std::path::Path,
+        enabled: bool,
+        active: watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
+        state_requests: Arc<Notify>,
+    ) -> Self {
+        let reader = NotificationReader::new(path);
+        let published = Arc::new(Mutex::new(Published {
+            status: reader.status.clone(),
+            ..Default::default()
+        }));
+        let (enabled, settings) = watch::channel(enabled);
+        tauri::async_runtime::spawn(run(
+            reader,
+            published.clone(),
+            settings,
+            active,
+            stop,
+            state_requests,
+        ));
+        Self { published, enabled }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.send_if_modified(|current| {
+            if *current == enabled {
+                return false;
+            }
+            *current = enabled;
+            self.published.lock().unwrap().update = NotificationUpdate::default();
+            true
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn permission_changed(&self, status: Value) {
+        self.enabled.send_modify(|_| {
+            let mut published = self.published.lock().unwrap();
+            published.status = status;
+            published.update = NotificationUpdate::default();
+        });
+    }
+
+    pub fn status(&self) -> Value {
+        self.published.lock().unwrap().status.clone()
+    }
+
+    pub fn snapshot(&self, announce: bool) -> NotificationUpdate {
+        self.published.lock().unwrap().snapshot(announce)
+    }
+}
+
+async fn run(
+    mut reader: NotificationReader,
+    published: Arc<Mutex<Published>>,
+    mut settings: watch::Receiver<bool>,
+    mut active: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
+    state_requests: Arc<Notify>,
+) {
+    let wake = Arc::new(Notify::new());
+    while !*stop.borrow() {
+        #[cfg(target_os = "windows")]
+        let events = wake.clone();
+        let enabled = *settings.borrow_and_update();
+        let result = tokio::task::spawn_blocking(move || {
+            let update = reader.read(enabled);
+            #[cfg(target_os = "windows")]
+            if !enabled || reader.status["access"] != "Allowed" {
+                reader.subscription = None;
+            } else if reader.subscription.is_none() {
+                reader.subscription =
+                    crate::platform::windows::notifications::Subscription::try_start(events);
+            }
+            (reader, update)
+        })
+        .await;
+        let Ok((next, update)) = result else { break };
+        reader = next;
+        {
+            // Keep the settings read lock until publication so disabling the
+            // feature cannot race a late provider response.
+            let setting = settings.borrow();
+            if setting.has_changed() {
+                continue;
+            }
+            let mut current = published.lock().unwrap();
+            let changed = update.newest.is_some() || current.update.count != update.count;
+            *current = Published {
+                status: reader.status.clone(),
+                update,
+            };
+            if changed && *active.borrow() {
+                state_requests.notify_one();
+            }
+        }
+
+        loop {
+            let visible = *active.borrow_and_update();
+            #[cfg(target_os = "windows")]
+            let subscribed = reader.subscription.is_some();
+            #[cfg(not(target_os = "windows"))]
+            let subscribed = false;
+            let interval = if visible && !subscribed {
+                NOTIFICATION_REFRESH_INTERVAL
+            } else {
+                Duration::from_secs(30)
+            };
+            tokio::select! {
+                _ = stop.changed() => return,
+                changed = settings.changed() => {
+                    if changed.is_err() { return; }
+                    break;
+                }
+                changed = active.changed(), if enabled => {
+                    if changed.is_err() { return; }
+                    if *active.borrow() { break; }
+                }
+                _ = wake.notified(), if visible && subscribed => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    break;
+                }
+                _ = tokio::time::sleep(interval), if enabled => break,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabling_immediately_discards_cached_notifications() {
+        let (enabled, mut settings) = watch::channel(true);
+        let feed = NotificationFeed {
+            enabled,
+            published: Default::default(),
+        };
+        feed.published.lock().unwrap().update.count = 1;
+        feed.set_enabled(true);
+        assert!(!settings.has_changed().unwrap());
+        assert_eq!(feed.snapshot(false).count, 1);
+        feed.set_enabled(false);
+        assert!(!*settings.borrow_and_update());
+        assert_eq!(feed.snapshot(false).count, 0);
+    }
+
+    #[test]
+    fn handshakes_do_not_consume_or_replay_alerts() {
+        let mut feed = Published::default();
+        feed.update.newest = Some(json!({"title":"new"}));
+        feed.update.count = 1;
+        assert!(feed.snapshot(false).newest.is_none());
+        assert_eq!(feed.snapshot(true).newest.unwrap()["title"], "new");
+        assert!(feed.snapshot(true).newest.is_none());
+        assert_eq!(feed.snapshot(true).count, 1);
     }
 }
 

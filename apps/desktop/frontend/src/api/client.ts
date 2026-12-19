@@ -1,7 +1,7 @@
 import type { operations } from "./generated";
 
 export type ExtensionRequest = operations["manage_extension"]["requestBody"]["content"]["application/json"];
-export type EditorApi = typeof import("./http").agentApi;
+type EditorApi = typeof import("./http").agentApi;
 
 let implementation: EditorApi | null = null;
 

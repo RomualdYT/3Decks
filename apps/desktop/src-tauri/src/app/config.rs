@@ -1,11 +1,17 @@
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, io::Write, path::PathBuf, sync::RwLock};
+use std::{
+    collections::HashSet,
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
 
 const DEFAULT_CONFIG: &str = include_str!("../../../default-config.json");
 
 pub struct ConfigStore {
     path: PathBuf,
-    current: RwLock<Value>,
+    current: RwLock<Arc<Value>>,
 }
 
 impl ConfigStore {
@@ -28,12 +34,24 @@ impl ConfigStore {
         validate(&raw)?;
         Ok(Self {
             path,
-            current: RwLock::new(raw),
+            current: RwLock::new(Arc::new(raw)),
         })
     }
 
     pub fn document(&self) -> Value {
+        self.shared_document().as_ref().clone()
+    }
+
+    pub fn shared_document(&self) -> Arc<Value> {
         self.current.read().unwrap().clone()
+    }
+
+    pub fn features(&self) -> Value {
+        self.current.read().unwrap()["features"].clone()
+    }
+
+    pub fn obs_enabled(&self) -> bool {
+        self.current.read().unwrap()["integrations"]["obs"]["enabled"] == true
     }
 
     pub fn feature_enabled(&self, name: &str) -> bool {
@@ -77,7 +95,7 @@ impl ConfigStore {
         }
         let disk: Value = serde_json::from_slice(&fs::read(&self.path).map_err(|e| e.to_string())?)
             .map_err(|e| format!("Configuration changed on disk: {e}"))?;
-        if disk != *current {
+        if disk != **current {
             return Err("Configuration changed on disk; restart before saving".into());
         }
         candidate["revision"] = json!(old_revision + 1);
@@ -90,12 +108,12 @@ impl ConfigStore {
             let _ = fs::remove_file(&temporary);
             return Err(error.to_string());
         }
-        *current = candidate.clone();
+        *current = Arc::new(candidate.clone());
         Ok(candidate)
     }
 
     pub fn snapshot(&self, locale: &str) -> Value {
-        snapshot(&self.document(), locale)
+        snapshot(&self.shared_document(), locale)
     }
 
     pub fn resolve(&self, page: &str, button: &str, hold: bool) -> Option<Value> {

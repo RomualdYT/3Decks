@@ -221,10 +221,7 @@ async fn download(client: &reqwest::Client, badge: &Badge) -> Option<Vec<u8>> {
 }
 
 pub async fn run(service: &Service) {
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tick.tick().await;
         let badges: Vec<Badge> = service
             .snapshot
             .read()
@@ -234,19 +231,43 @@ pub async fn run(service: &Service) {
             .rev()
             .flat_map(|message| message.badges.clone())
             .collect();
-        let active: HashSet<u32> = badges.iter().map(|badge| badge.token).collect();
-        for badge in badges {
-            if !service.badges.lock().unwrap().pending(badge.token) {
-                continue;
-            }
-            let frame = download(&service.http, &badge).await;
+        let next = {
+            let cache = service.badges.lock().unwrap();
+            badges.iter().find(|badge| cache.pending(badge.token))
+        };
+        if let Some(badge) = next {
+            let active = badges.iter().map(|badge| badge.token).collect();
+            let frame = download(&service.http, badge).await;
+            let ready = frame.is_some();
             service
                 .badges
                 .lock()
                 .unwrap()
                 .insert(badge.token, frame, &active);
-            // Re-read current history after every download: never drain a stale channel queue.
-            break;
+            if ready {
+                service.snapshot_changed.notify_one();
+            }
+            // Bound downloads during bursts, then re-read the current channel.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+
+        let retry = service
+            .badges
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|entry| entry.frame.is_none() && badges.iter().any(|b| b.token == entry.token))
+            .map(|entry| entry.retry_at)
+            .min();
+        if let Some(deadline) = retry {
+            tokio::select! {
+                _ = service.history_changed.notified() => {},
+                _ = tokio::time::sleep_until(deadline.into()) => {},
+            }
+        } else {
+            service.history_changed.notified().await;
         }
     }
 }

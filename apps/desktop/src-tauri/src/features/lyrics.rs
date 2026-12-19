@@ -131,6 +131,7 @@ pub fn parse_lrc(input: &str) -> Vec<Line> {
 
 fn publish(shared: &Shared, message: Value) {
     *shared.latest_lyrics.write().unwrap() = message.clone();
+    shared.editor.changed();
     let _ = shared.lyrics_updates.send(message);
 }
 

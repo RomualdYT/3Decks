@@ -1,34 +1,12 @@
 //! Top-level desktop windows. Handles are revalidated before activation.
 use crate::platform::windowing::Window;
-use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE,
+    EnumWindows, GW_OWNER, GetWindow, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
+    ShowWindow,
 };
-
-pub(crate) fn process_name(pid: u32) -> Option<String> {
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut path = [0_u16; 1024];
-    let mut length = path.len() as u32;
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut length,
-        )
-    };
-    let _ = unsafe { CloseHandle(handle) };
-    result.ok()?;
-    let path = String::from_utf16_lossy(&path[..length as usize]);
-    std::path::Path::new(&path)
-        .file_stem()
-        .map(|name| name.to_string_lossy().into_owned())
-}
+use windows::core::BOOL;
 
 unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> BOOL {
     let windows = unsafe { &mut *(context.0 as *mut Vec<Window>) };
@@ -53,7 +31,7 @@ unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> BOOL {
         return true.into();
     }
     windows.push(Window {
-        app: process_name(pid).unwrap_or_else(|| format!("PID {pid}")),
+        app: super::process::display_name(pid).unwrap_or_else(|| format!("PID {pid}")),
         title: String::from_utf16_lossy(&text[..count as usize]),
         pid: i64::from(pid),
         number: hwnd.0 as isize as i64,
@@ -95,4 +73,46 @@ pub async fn focus(window: &Window) -> Result<&'static str, String> {
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Keep the draft in the same webview. Old WebView2 runtimes may support
+/// neither hint, so visibility restoration is independent of both interfaces.
+pub fn set_editor_activity(window: &tauri::WebviewWindow, visible: bool) {
+    use webview2_com::{
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
+        },
+        TrySuspendCompletedHandler,
+    };
+    use windows::core::Interface;
+
+    let _ = window.with_webview(move |webview| {
+        // SAFETY: all controller operations run on the owning UI thread.
+        unsafe {
+            let controller = webview.controller();
+            if visible {
+                let _ = controller.SetIsVisible(true);
+            }
+            let Ok(core) = controller.CoreWebView2() else {
+                return;
+            };
+            if let Ok(memory) = core.cast::<ICoreWebView2_19>() {
+                let target = if visible {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                };
+                let _ = memory.SetMemoryUsageTargetLevel(target);
+            }
+            if let Ok(page) = core.cast::<ICoreWebView2_3>() {
+                if visible {
+                    let _ = page.Resume();
+                } else if controller.SetIsVisible(false).is_ok() {
+                    let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = page.TrySuspend(&done);
+                }
+            }
+        }
+    });
 }

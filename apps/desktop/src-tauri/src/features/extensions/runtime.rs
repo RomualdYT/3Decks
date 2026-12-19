@@ -3,7 +3,7 @@ use super::{Worker, now, validate_snapshot};
 use serde_json::{Value, json};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 #[derive(Clone)]
@@ -60,7 +60,13 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub fn spawn(mut worker: Worker, manifest: Value, initialize: Value) -> Self {
+    pub fn spawn(
+        mut worker: Worker,
+        manifest: Value,
+        mut active: watch::Receiver<bool>,
+        changed: Arc<Notify>,
+        initialize: Value,
+    ) -> Self {
         let (commands, mut receiver) = mpsc::channel::<Command>(16);
         let view = Arc::new(RwLock::new(View {
             status: "starting".into(),
@@ -86,15 +92,22 @@ impl Runtime {
                         return;
                     }
                     published.write().unwrap().status = "ready".into();
+                    changed.notify_one();
                     let delay =
                         Duration::from_secs_f64(manifest["poll_interval"].as_f64().unwrap_or(2.0));
                     let mut tick = tokio::time::interval(delay);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
+                        let polling = *active.borrow_and_update();
                         let command = tokio::select! {
                             command = receiver.recv() => match command { Some(command) => command, None => break },
-                            _ = tick.tick() => {
-                                if let Err(error) = poll(&mut worker, &manifest, &published).await {
+                            result = active.changed() => {
+                                if result.is_err() { break; }
+                                tick.reset_immediately();
+                                continue;
+                            }
+                            _ = tick.tick(), if polling => {
+                                if let Err(error) = poll(&mut worker, &manifest, &published, &changed).await {
                                     fail(&published, error);
                                     break;
                                 }
@@ -104,7 +117,8 @@ impl Runtime {
                         match command {
                             #[cfg(test)]
                             Command::Poll { reply } => {
-                                let result = poll(&mut worker, &manifest, &published).await;
+                                let result =
+                                    poll(&mut worker, &manifest, &published, &changed).await;
                                 let error = result.as_ref().err().cloned();
                                 let _ = reply.send(result);
                                 tick.reset();
@@ -135,6 +149,7 @@ impl Runtime {
                     _ = stopped => {},
                 }
             }
+            changed.notify_one();
             let _ = worker.child.kill().await;
         });
         Self {
@@ -188,11 +203,19 @@ fn fail(view: &RwLock<View>, error: String) {
     view.snapshot = json!({});
 }
 
-async fn poll(worker: &mut Worker, manifest: &Value, view: &RwLock<View>) -> Result<Value, String> {
+async fn poll(
+    worker: &mut Worker,
+    manifest: &Value,
+    view: &RwLock<View>,
+    changed: &Notify,
+) -> Result<Value, String> {
     let snapshot = worker.call("poll", json!({})).await?;
     validate_snapshot(manifest, &snapshot)?;
     let mut view = view.write().unwrap();
-    view.snapshot = snapshot.clone();
+    if view.snapshot != snapshot {
+        view.snapshot = snapshot.clone();
+        changed.notify_one();
+    }
     view.updated_at = now();
     Ok(snapshot)
 }

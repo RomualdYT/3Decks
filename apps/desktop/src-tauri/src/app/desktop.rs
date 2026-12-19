@@ -1,5 +1,5 @@
 use crate::app::state::Shared;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const CATALOG: &str = include_str!("../../../catalog.json");
 
@@ -130,12 +130,8 @@ fn supported_action(kind: &str) -> bool {
     }
 }
 
-pub fn catalog(shared: &Shared) -> Result<Value, String> {
-    let mut catalog: Value = serde_json::from_str(CATALOG).map_err(|error| error.to_string())?;
-    let config = shared.config.document();
-    let os = platform();
-    let obs = config["integrations"]["obs"]["enabled"].as_bool() == Some(true);
-    let notifications_available = shared.notifications.lock().unwrap().available();
+fn capabilities(shared: &Shared, notifications_available: bool) -> Value {
+    let obs = shared.config.obs_enabled();
     let mut capabilities = json!({
         "volume":cfg!(any(target_os = "macos", target_os = "windows")), "mute":cfg!(any(target_os = "macos", target_os = "windows")),
         "mic":cfg!(any(target_os = "macos", target_os = "windows")), "audio_output":cfg!(any(target_os = "macos", target_os = "windows")),
@@ -160,8 +156,16 @@ pub fn catalog(shared: &Shared) -> Result<Value, String> {
     if !shared.config.feature_enabled("media") {
         capabilities["app_volume"] = json!(false);
     }
+    capabilities
+}
+
+pub fn catalog(shared: &Shared) -> Result<Value, String> {
+    let mut catalog: Value = serde_json::from_str(CATALOG).map_err(|error| error.to_string())?;
+    let os = platform();
+    let notifications_available = shared.notifications.status()["available"] == true;
+    let capabilities = capabilities(shared, notifications_available);
     catalog["capabilities"] = capabilities.clone();
-    let extension_catalog = shared.extension_catalog.read().unwrap().clone();
+    let extension_catalog = shared.extension_catalog.read().unwrap();
     if let Some(actions) = catalog["actions"].as_array_mut() {
         for action in actions {
             let kind = action["kind"].as_str().unwrap_or("");
@@ -176,11 +180,17 @@ pub fn catalog(shared: &Shared) -> Result<Value, String> {
         for feature in features {
             let name = feature["key"].as_str().unwrap_or("").to_owned();
             if name == "media" && cfg!(target_os = "windows") {
-                feature["description"]["fr"] = json!("Lit et contrôle la session multimédia Windows active ; les informations disponibles dépendent du lecteur.");
-                feature["description"]["en"] = json!("Reads and controls the active Windows media session; available details depend on the player.");
+                feature["description"]["fr"] = json!(
+                    "Lit et contrôle la session multimédia Windows active ; les informations disponibles dépendent du lecteur."
+                );
+                feature["description"]["en"] = json!(
+                    "Reads and controls the active Windows media session; available details depend on the player."
+                );
             }
             if name == "audio_output" && cfg!(target_os = "windows") {
-                feature["description"]["fr"] = json!("Consultez les sorties audio et choisissez la sortie par défaut dans les paramètres Son de Windows.");
+                feature["description"]["fr"] = json!(
+                    "Consultez les sorties audio et choisissez la sortie par défaut dans les paramètres Son de Windows."
+                );
                 feature["description"]["en"] = json!(
                     "View audio outputs and choose the default output in Windows Sound settings."
                 );
@@ -234,13 +244,7 @@ pub fn catalog(shared: &Shared) -> Result<Value, String> {
     Ok(catalog)
 }
 
-pub fn state(shared: &Shared) -> Result<Value, String> {
-    let status = shared.snapshot();
-    let config = shared.config.document();
-    let catalog = catalog(shared)?;
-    let mut snapshot = shared.latest_state.read().unwrap().clone();
-    snapshot["lyrics"] = shared.latest_lyrics.read().unwrap().clone();
-    let extension_snapshots = shared.extension_snapshots.read().unwrap();
+pub fn extension_previews(extension_snapshots: &Value) -> Value {
     let mut extension_previews = serde_json::Map::new();
     let mut extension_sources = serde_json::Map::new();
     if let Some(packages) = extension_snapshots.as_object() {
@@ -273,30 +277,53 @@ pub fn state(shared: &Shared) -> Result<Value, String> {
             }
         }
     }
-    snapshot["extension_previews"] = Value::Object(extension_previews);
-    snapshot["extension_sources"] = Value::Object(extension_sources);
+    json!({"panels":extension_previews,"sources":extension_sources})
+}
+
+pub fn state(shared: &Shared) -> Value {
+    let status = shared.snapshot();
+    let features = shared.config.features();
+    let notifications = shared.notifications.status();
+    let latest = shared.latest_state.read().unwrap().clone();
+    let mut snapshot = latest.as_ref().clone();
+    if features["notifications"] == false {
+        snapshot["notifications"] = json!([]);
+        snapshot["notification_count"] = json!(0);
+        if let Some(fields) = snapshot.as_object_mut() {
+            fields.remove("notification_new");
+        }
+    }
+    snapshot["lyrics"] = shared.latest_lyrics.read().unwrap().clone();
+    snapshot["stream_chat"] = shared.chat_updates.borrow().as_ref().clone();
+    let previews = shared.editor.previews.read().unwrap();
+    snapshot["extension_previews"] = previews["panels"].clone();
+    snapshot["extension_sources"] = previews["sources"].clone();
+    drop(previews);
     let windows = shared.windows.read().unwrap();
     snapshot["apps"] = json!(windows.iter().map(|window| &window.app).collect::<Vec<_>>());
-    snapshot["active_app"] = json!(windows
-        .first()
-        .map(|window| window.app.as_str())
-        .unwrap_or(""));
-    let features = config["features"].clone();
-    Ok(json!({
+    snapshot["active_app"] = json!(
+        windows
+            .first()
+            .map(|window| window.app.as_str())
+            .unwrap_or("")
+    );
+    drop(windows);
+    let mut state = json!({
         "version":env!("CARGO_PKG_VERSION"), "config_revision":status.config_revision,
         "catalog_revision":shared.catalog_revision.load(std::sync::atomic::Ordering::SeqCst),
         "platform":platform(), "listen":format!("0.0.0.0:{}", status.tcp_port),
-        "hints":address_hints(status.tcp_port),
+        "hints":shared.editor.addresses(status.tcp_port),
         "token_set":false,
         "pairing":{"required":true,"code":status.pairing_code,"expires_in":0},
         "discovery_port":status.discovery_port,
         "clients":shared.clients(), "paired_devices":shared.paired_devices(),
-        "capabilities":catalog["capabilities"], "features":features,
-        "notifications":shared.notifications.lock().unwrap().status(),
-        "snapshot":snapshot,
+        "capabilities":capabilities(shared, notifications["available"] == true), "features":features,
+        "notifications":notifications,
         "logs":[status.last_event], "events":[], "counters":{},
-        "paused":false, "pause_remaining":null
-    }))
+        "paused":shared.controls_paused(), "pause_remaining":null
+    });
+    state["snapshot"] = snapshot;
+    state
 }
 
 pub fn apps(shared: &Shared) -> Value {

@@ -1,13 +1,15 @@
 //! Native tray menu and the small set of desktop-only actions it exposes.
-use super::{desktop, logging, state::Shared};
+use super::{logging, state::Shared};
 use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+#[cfg(target_os = "windows")]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{
+    AppHandle, Manager,
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::{TrayIcon, TrayIconBuilder},
-    AppHandle, Manager,
 };
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
@@ -34,11 +36,7 @@ fn french() -> bool {
 }
 
 fn label(fr: &'static str, en: &'static str) -> &'static str {
-    if french() {
-        fr
-    } else {
-        en
-    }
+    if french() { fr } else { en }
 }
 
 fn item(app: &AppHandle, id: &str, fr: &str, en: &str) -> tauri::Result<MenuItem<tauri::Wry>> {
@@ -47,6 +45,7 @@ fn item(app: &AppHandle, id: &str, fr: &str, en: &str) -> tauri::Result<MenuItem
 
 pub struct TrayMenu {
     tray: TrayIcon<tauri::Wry>,
+    opening: tokio::sync::Mutex<()>,
     status: MenuItem<tauri::Wry>,
     connect: MenuItem<tauri::Wry>,
     resume: MenuItem<tauri::Wry>,
@@ -179,13 +178,29 @@ impl TrayMenu {
             .default_window_icon()
             .expect("Tauri icon missing")
             .clone();
-        let tray = TrayIconBuilder::new()
+        let builder = TrayIconBuilder::new()
             .icon(icon)
             .menu(&menu)
-            .on_menu_event(|app, event| handle(app.clone(), event.id.as_ref().to_owned()))
-            .build(app)?;
+            .on_menu_event(|app, event| handle(app.clone(), event.id.as_ref().to_owned()));
+        #[cfg(target_os = "windows")]
+        let builder = builder
+            .show_menu_on_left_click(false)
+            .on_tray_icon_event(|tray, event| {
+                if matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                ) {
+                    request_editor(tray.app_handle());
+                }
+            });
+        let tray = builder.build(app)?;
         Ok(Self {
             tray,
+            opening: tokio::sync::Mutex::new(()),
             status,
             connect,
             resume,
@@ -248,9 +263,20 @@ impl TrayMenu {
             connected: status.connected > 0,
             paused,
             features: FEATURES.map(|feature| shared.config.feature_enabled(feature)),
-            obs: shared.config.document()["integrations"]["obs"]["enabled"].as_bool() == Some(true),
+            obs: shared.config.obs_enabled(),
             autostart: app.autolaunch().is_enabled().unwrap_or(false),
         };
+        let app = app.clone();
+        if let Err(error) = app.clone().run_on_main_thread(move || {
+            if let Some(menu) = app.try_state::<TrayMenu>() {
+                menu.apply_snapshot(snapshot);
+            }
+        }) {
+            logging::append(&format!("Tray refresh failed: {error}"));
+        }
+    }
+
+    fn apply_snapshot(&self, snapshot: TraySnapshot) {
         let mut last = self.last.lock().unwrap();
         if last.as_ref() == Some(&snapshot) {
             return;
@@ -269,6 +295,10 @@ impl TrayMenu {
     }
 }
 
+pub(crate) fn request_editor(app: &AppHandle) {
+    handle(app.clone(), "open".into());
+}
+
 fn handle(app: AppHandle, id: String) {
     tauri::async_runtime::spawn(async move {
         if let Err(error) = dispatch(&app, &id).await {
@@ -279,22 +309,25 @@ fn handle(app: AppHandle, id: String) {
                 .kind(MessageDialogKind::Error)
                 .show(|_| {});
         }
-        if let (Some(menu), Some(shared)) =
-            (app.try_state::<TrayMenu>(), app.try_state::<Arc<Shared>>())
-        {
-            menu.refresh(&app, &shared);
+        if let Some(shared) = app.try_state::<Arc<Shared>>() {
+            shared.tray_changed.notify_one();
         }
     });
 }
 
 async fn dispatch(app: &AppHandle, id: &str) -> Result<(), String> {
-    let shared = app.state::<Arc<Shared>>();
+    let shared = app.try_state::<Arc<Shared>>().ok_or("3Decks is starting")?;
     match id {
-        "open" => crate::open_editor_at(app, "").map_err(|error| error.to_string()),
-        "connect" => {
-            crate::open_editor_at(app, "settings/connection").map_err(|error| error.to_string())
+        "open" | "connect" | "diag.status" => {
+            let menu = app.try_state::<TrayMenu>().ok_or("Menu unavailable")?;
+            let _opening = menu.opening.lock().await;
+            let route = match id {
+                "connect" => "settings/connection",
+                "diag.status" => "status",
+                _ => "",
+            };
+            crate::open_editor_at(app, route).map_err(|error| error.to_string())
         }
-        "diag.status" => crate::open_editor_at(app, "status").map_err(|error| error.to_string()),
         "pause.15" => {
             shared.pause_controls(Some(Duration::from_secs(15 * 60)));
             logging::append("Controls paused for 15 minutes");
@@ -327,10 +360,13 @@ async fn dispatch(app: &AppHandle, id: &str) -> Result<(), String> {
             Ok(())
         }
         "diag.copy" => {
-            let address = desktop::address_hints(shared.snapshot().tcp_port)
+            let port = shared.snapshot().tcp_port;
+            let address = shared
+                .editor
+                .addresses(port)
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| format!("127.0.0.1:{}", shared.snapshot().tcp_port));
+                .unwrap_or_else(|| format!("127.0.0.1:{port}"));
             copy_address(&address)
         }
         "diag.logs" => {
@@ -379,7 +415,6 @@ fn toggle_setting(shared: &Shared, name: &str) -> Result<(), String> {
     *current = serde_json::json!(!enabled);
     let saved = shared.config.save(document)?;
     let revision = saved["revision"].as_u64().unwrap_or(0);
-    let _ = shared.config_updates.send(revision);
     shared.update(|status| {
         status.config_revision = revision;
         status.last_event = format!(

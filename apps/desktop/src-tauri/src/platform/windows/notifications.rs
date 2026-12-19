@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use super::apartment::WinRtApartment;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
@@ -18,21 +18,6 @@ use windows::UI::Notifications::{NotificationKinds, UserNotification};
 const MAX_AGE_SECONDS: u64 = 6 * 60 * 60;
 const WINDOWS_EPOCH_OFFSET_TICKS: i64 = 116_444_736_000_000_000;
 const TICKS_PER_SECOND: i64 = 10_000_000;
-
-struct WinRtApartment;
-
-impl WinRtApartment {
-    fn enter() -> Result<Self, String> {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|error| error.to_string())?;
-        Ok(Self)
-    }
-}
-
-impl Drop for WinRtApartment {
-    fn drop(&mut self) {
-        unsafe { RoUninitialize() };
-    }
-}
 
 #[derive(Debug)]
 struct Access {
@@ -145,6 +130,30 @@ pub fn error_status(error: &str) -> Value {
             error: error.to_owned(),
         },
     )
+}
+
+/// NotificationChanged is optional on unpackaged hosts.
+pub(crate) struct Subscription {
+    listener: UserNotificationListener,
+    token: i64,
+}
+
+impl Subscription {
+    pub fn try_start(wake: std::sync::Arc<tokio::sync::Notify>) -> Option<Self> {
+        let _apartment = WinRtApartment::enter().ok()?;
+        let listener = UserNotificationListener::Current().ok()?;
+        let token = listener.NotificationChanged(&windows::Foundation::TypedEventHandler::new(
+            move |_, _| { wake.notify_one(); Ok(()) }
+        )).ok()?;
+        Some(Self { listener, token })
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let _apartment = WinRtApartment::enter();
+        let _ = self.listener.RemoveNotificationChanged(self.token);
+    }
 }
 
 pub fn read() -> Result<NotificationRead, String> {

@@ -1,66 +1,31 @@
-use crate::app::config::{validate, ConfigStore};
+mod clients;
+mod layout;
+mod pairing;
+use crate::app::config::{ConfigStore, validate};
 use crate::app::onboarding::OnboardingStore;
 use crate::features::artwork::ArtworkCache;
 use crate::features::extensions::ExtensionHost;
-use crate::features::notifications::NotificationReader;
+use crate::features::notifications::NotificationFeed;
 use crate::features::telemetry::Telemetry;
 use crate::platform::windowing::Window;
-use rand::{rand_core::UnwrapErr, rngs::SysRng, RngExt, TryRng};
-use serde::{Deserialize, Serialize};
+pub use layout::console_state;
+use pairing::{CredentialFile, Pairing, new_code};
+use serde::Serialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
-    net::IpAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
-use subtle::ConstantTimeEq;
-use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{broadcast, watch, Semaphore};
+use tauri::{AppHandle, Manager};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, broadcast, watch};
 
-fn extension_text(value: &Value, locale: &str, max_bytes: usize) -> String {
-    let text = value
-        .as_str()
-        .or_else(|| value[locale].as_str())
-        .or_else(|| value["en"].as_str())
-        .unwrap_or("");
-    let mut output = String::new();
-    for character in text.chars() {
-        if output.len() + character.len_utf8() > max_bytes {
-            break;
-        }
-        output.push(character);
-    }
-    output
-}
-
-/// Resolve extension text per connected console, preserving bilingual data in
-/// the shared desktop snapshot. Limits match the console's UTF-8 buffers.
-pub fn console_state(state: &Value, locale: &str) -> Value {
-    let mut state = state.clone();
-    if let Some(panels) = state["extension_panels"].as_array_mut() {
-        for panel in panels {
-            panel["title"] = Value::String(extension_text(&panel["title"], locale, 64));
-            if let Some(cards) = panel["cards"].as_array_mut() {
-                for card in cards {
-                    for (field, limit) in [("label", 24), ("detail", 64)] {
-                        card[field] = Value::String(extension_text(&card[field], locale, limit));
-                    }
-                }
-            }
-        }
-    }
-    state
-}
-
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq)]
 pub struct Status {
     pub running: bool,
     pub error: Option<String>,
@@ -68,12 +33,8 @@ pub struct Status {
     pub discovery_port: u16,
     pub pairing_code: String,
     pub connected: usize,
-    pub paired: usize,
+    editor_visible: bool,
     pub config_revision: u64,
-    pub volume: Option<u8>,
-    pub windows_count: usize,
-    pub cpu: Option<u8>,
-    pub memory: Option<u8>,
     pub last_event: String,
 }
 
@@ -83,40 +44,8 @@ pub struct ClientSummary {
     pub address: String,
     pub device_id: String,
     pub name: String,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct CredentialFile {
-    // Console name -> SHA-256 of the individual bearer token.
-    devices: HashMap<String, String>,
-}
-
-fn persist_credentials(path: &PathBuf, credentials: &CredentialFile) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(credentials).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|error| error.to_string())?;
-    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = written.and_then(|()| fs::rename(&temporary, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(|error| error.to_string())
-}
-
-struct Pairing {
-    code: String,
-    by_ip: HashMap<IpAddr, Vec<Instant>>,
-    all: Vec<Instant>,
+    #[serde(skip)]
+    system_dashboard: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -137,19 +66,27 @@ impl ControlsPause {
 }
 
 pub struct Shared {
-    app: AppHandle,
+    pub(crate) app: AppHandle,
     status: Mutex<Status>,
     credentials: Mutex<CredentialFile>,
     pairing: Mutex<Pairing>,
     credentials_path: PathBuf,
+    pub editor: Arc<super::editor::Editor>,
     pub config: ConfigStore,
     pub windows: RwLock<Vec<Window>>,
-    pub latest_state: RwLock<Value>,
+    pub latest_state: RwLock<Arc<Value>>,
     clients: RwLock<Vec<ClientSummary>>,
     next_client: AtomicU64,
-    pub telemetry: Arc<Mutex<Telemetry>>,
+    pub telemetry: Telemetry,
+    pub audio_outputs: AsyncMutex<Option<(Instant, Value)>>,
+    pub state_collection: AsyncMutex<()>,
+    #[cfg(target_os = "windows")]
+    pub native: crate::platform::windows::monitor::Monitor,
+    pub state_requests: Arc<Notify>,
     pub stream_chat: Arc<crate::features::stream_chat::Service>,
-    pub notifications: Arc<Mutex<NotificationReader>>,
+    pub notifications: NotificationFeed,
+    pub active: watch::Sender<bool>,
+    pub tray_changed: Notify,
     pub artwork: Arc<Mutex<ArtworkCache>>,
     pub onboarding: OnboardingStore,
     pub extensions: Arc<tokio::sync::Mutex<ExtensionHost>>,
@@ -157,18 +94,14 @@ pub struct Shared {
     pub catalog_revision: AtomicU64,
     pub extension_snapshots: RwLock<Value>,
     pub config_updates: watch::Sender<u64>,
-    pub state_updates: broadcast::Sender<Value>,
+    pub state_updates: broadcast::Sender<Arc<Value>>,
     pub lyrics_updates: broadcast::Sender<Value>,
-    pub chat_updates: broadcast::Sender<Value>,
+    pub chat_updates: watch::Sender<Arc<Value>>,
     pub latest_lyrics: RwLock<Value>,
     pub revoked: broadcast::Sender<String>,
     pub actions: Semaphore,
     controls_pause: Mutex<ControlsPause>,
     pub stop: watch::Sender<bool>,
-}
-
-fn new_code() -> String {
-    format!("{:06}", UnwrapErr(SysRng).random_range(0..1_000_000))
 }
 
 impl Shared {
@@ -238,15 +171,30 @@ impl Shared {
                 new_code()
             }
         };
-        let paired = credentials.devices.len();
         let (stop, _) = watch::channel(false);
         let (config_updates, _) = watch::channel(config_revision);
         let (state_updates, _) = broadcast::channel(32);
         let (lyrics_updates, _) = broadcast::channel(8);
-        let (chat_updates, _) = broadcast::channel(8);
+        let stream_chat = Arc::new(crate::features::stream_chat::Service::new(
+            directory.join("stream-chat.json"),
+        )?);
+        let (chat_updates, _) = watch::channel(Arc::new(serde_json::json!(stream_chat.snapshot())));
         let (revoked, _) = broadcast::channel(32);
-        let extension_host = ExtensionHost::new(directory.join("extensions"))?;
-        let extension_catalog = extension_host.catalog();
+        let (active, display) = watch::channel(false);
+        let mut extension_host = ExtensionHost::new(directory.join("extensions"), display.clone())?;
+        let state_requests = Arc::new(Notify::new());
+        let notifications = NotificationFeed::start(
+            &directory,
+            config.feature_enabled("notifications"),
+            display,
+            stop.subscribe(),
+            state_requests.clone(),
+        );
+        let extension_catalog = extension_host
+            .changed_catalog()
+            .unwrap_or_else(|| extension_host.catalog());
+        let editor = Arc::new(super::editor::Editor::default());
+        *editor.previews.write().unwrap() = super::desktop::extension_previews(&Value::Null);
         Ok(Self {
             app,
             status: Mutex::new(Status {
@@ -256,12 +204,8 @@ impl Shared {
                 discovery_port,
                 pairing_code: code.clone(),
                 connected: 0,
-                paired,
+                editor_visible: false,
                 config_revision,
-                volume: None,
-                windows_count: 0,
-                cpu: None,
-                memory: None,
                 last_event: "Starting server…".into(),
             }),
             credentials: Mutex::new(credentials),
@@ -275,14 +219,25 @@ impl Shared {
             extension_catalog: RwLock::new(extension_catalog),
             catalog_revision: AtomicU64::new(1),
             extension_snapshots: RwLock::new(serde_json::json!({})),
+            editor: editor.clone(),
             config,
             windows: RwLock::new(Vec::new()),
-            latest_state: RwLock::new(serde_json::json!({"type":"state.update"})),
+            latest_state: RwLock::new(Arc::new(serde_json::json!({"type":"state.update"}))),
             clients: RwLock::new(Vec::new()),
             next_client: AtomicU64::new(1),
-            telemetry: Arc::new(Mutex::new(Telemetry::new())),
-            stream_chat: Arc::new(crate::features::stream_chat::Service::new(directory.join("stream-chat.json"))?),
-            notifications: Arc::new(Mutex::new(NotificationReader::new(&directory))),
+            telemetry: Telemetry::default(),
+            audio_outputs: AsyncMutex::new(None),
+            state_collection: AsyncMutex::new(()),
+            #[cfg(target_os = "windows")]
+            native: crate::platform::windows::monitor::Monitor::start(
+                state_requests.clone(),
+                editor,
+            )?,
+            state_requests,
+            stream_chat,
+            notifications,
+            active,
+            tray_changed: Notify::new(),
             artwork: Arc::new(Mutex::new(ArtworkCache::default())),
             onboarding: OnboardingStore::new(directory.join("onboarding.json")),
             config_updates,
@@ -299,20 +254,30 @@ impl Shared {
         })
     }
 
-    pub fn publish_extensions(&self, catalog: Value, snapshots: Value) {
-        let catalog_changed = {
+    pub fn publish_extensions(&self, catalog: Option<Value>, snapshots: Value) {
+        let catalog_changed = catalog.is_some_and(|catalog| {
             let mut current = self.extension_catalog.write().unwrap();
-            if *current == catalog { false } else {
+            if *current == catalog {
+                false
+            } else {
                 *current = catalog;
                 self.catalog_revision.fetch_add(1, Ordering::SeqCst);
                 true
             }
-        };
+        });
         let snapshots_changed = {
             let mut current = self.extension_snapshots.write().unwrap();
-            if *current == snapshots { false } else { *current = snapshots; true }
+            if *current == snapshots {
+                false
+            } else {
+                *self.editor.previews.write().unwrap() =
+                    super::desktop::extension_previews(&snapshots);
+                *current = snapshots;
+                true
+            }
         };
         if catalog_changed || snapshots_changed {
+            self.editor.changed();
             let _ = self.config_updates.send(self.snapshot().config_revision);
         }
     }
@@ -321,259 +286,96 @@ impl Shared {
         self.status.lock().unwrap().clone()
     }
 
+    pub fn editor_visible(&self) -> bool {
+        self.status.lock().unwrap().editor_visible
+    }
+
+    pub fn set_editor_visible(&self, visible: bool) -> bool {
+        let mut status = self.status.lock().unwrap();
+        if status.editor_visible == visible {
+            return false;
+        }
+        status.editor_visible = visible;
+        if !visible {
+            self.editor.reset();
+        }
+        self.update_activity(&status);
+        if visible && status.connected > 0 {
+            self.state_requests.notify_one();
+        }
+        true
+    }
+
+    fn update_activity(&self, status: &Status) {
+        let active = status.connected > 0 || status.editor_visible;
+        self.active.send_if_modified(|current| {
+            let changed = *current != active;
+            *current = active;
+            changed
+        });
+    }
+
     pub fn pause_controls(&self, duration: Option<Duration>) {
         *self.controls_pause.lock().unwrap() = match duration {
             Some(value) => ControlsPause::Until(Instant::now() + value),
             None => ControlsPause::Indefinite,
         };
+        self.editor.changed();
     }
 
     pub fn resume_controls(&self) {
         *self.controls_pause.lock().unwrap() = ControlsPause::Off;
+        self.editor.changed();
+    }
+
+    pub fn tray_refresh_delay(&self) -> Duration {
+        let fallback = Duration::from_secs(60);
+        match *self.controls_pause.lock().unwrap() {
+            ControlsPause::Until(end) => {
+                end.saturating_duration_since(Instant::now()).min(fallback)
+            }
+            _ => fallback,
+        }
     }
 
     pub fn controls_paused(&self) -> bool {
         let mut pause = self.controls_pause.lock().unwrap();
-        if !pause.active(Instant::now()) {
+        if matches!(*pause, ControlsPause::Until(_)) && !pause.active(Instant::now()) {
             *pause = ControlsPause::Off;
+            self.editor.changed();
         }
         pause.active(Instant::now())
     }
 
     pub fn update(&self, f: impl FnOnce(&mut Status)) {
-        let (copy, event) = {
+        let event = {
             let mut status = self.status.lock().unwrap();
-            let previous = status.last_event.clone();
+            let previous = status.clone();
             f(&mut status);
-            let event = (status.last_event != previous).then(|| status.last_event.clone());
-            (status.clone(), event)
+            if previous.connected != status.connected {
+                self.update_activity(&status);
+            }
+            if previous.config_revision != status.config_revision {
+                self.notifications
+                    .set_enabled(self.config.feature_enabled("notifications"));
+                self.config_updates.send_replace(status.config_revision);
+                self.state_requests.notify_one();
+            }
+            if previous.connected != status.connected
+                || previous.running != status.running
+                || previous.error != status.error
+                || previous.config_revision != status.config_revision
+            {
+                self.tray_changed.notify_one();
+            }
+            if *status != previous {
+                self.editor.changed();
+            }
+            (status.last_event != previous.last_event).then(|| status.last_event.clone())
         };
         if let Some(event) = event {
             crate::app::logging::append(&event);
         }
-        let _ = self.app.emit("backend-status", copy);
-    }
-
-    pub fn config_snapshot(&self, locale: &str) -> Value {
-        let mut snapshot = self.config.snapshot(locale);
-        let document = self.config.document();
-        let windows = self.windows.read().unwrap();
-        if let (Some(pages), Some(configured)) = (
-            snapshot["pages"].as_array_mut(),
-            document["pages"].as_array(),
-        ) {
-            for (page, source) in pages.iter_mut().zip(configured) {
-                if source["source"].as_str() == Some("windows")
-                    && source["layout"].as_str() == Some("list")
-                {
-                    page["entries"] = Value::Array(
-                        windows
-                            .iter()
-                            .enumerate()
-                            .map(|(index, window)| window.entry(index == 0))
-                            .collect(),
-                    );
-                }
-                if let Some(reference) = source["source"]
-                    .as_str()
-                    .and_then(|value| value.strip_prefix("ext:"))
-                {
-                    if let Some((id, name)) = reference.split_once('/') {
-                        let snapshots = self.extension_snapshots.read().unwrap();
-                        let entries = snapshots[id]["sources"][name].as_array();
-                        let render: Vec<Value> = entries.into_iter().flatten().take(32).enumerate().map(|(index, entry)| {
-                            let label = extension_text(&entry["label"], locale, 24);
-                            let detail = extension_text(&entry["detail"], locale, 40);
-                            let mut rendered = serde_json::json!({"id":entry["id"],"label":label,"icon":entry["icon"],"color":entry["color"],"active":entry["active"]});
-                            if source["layout"] == "list" { rendered["detail"] = serde_json::json!(detail); }
-                            else { rendered["slot"] = serde_json::json!(index); }
-                            rendered
-                        }).collect();
-                        if source["layout"] == "list" {
-                            page["entries"] = serde_json::json!(render);
-                        } else {
-                            page["buttons"] =
-                                serde_json::json!(render.into_iter().take(6).collect::<Vec<_>>());
-                        }
-                    }
-                }
-            }
-        }
-        snapshot
-    }
-
-    pub fn dynamic_window(&self, page: &str, id: &str) -> Option<Window> {
-        let document = self.config.document();
-        let configured = document["pages"]
-            .as_array()?
-            .iter()
-            .find(|item| item["id"].as_str() == Some(page))?;
-        if configured["source"].as_str() != Some("windows") {
-            return None;
-        }
-        self.windows
-            .read()
-            .unwrap()
-            .iter()
-            .find(|window| window.id() == id)
-            .cloned()
-    }
-
-    pub fn dynamic_extension_action(&self, page: &str, button: &str) -> Option<Value> {
-        let document = self.config.document();
-        let configured = document["pages"]
-            .as_array()?
-            .iter()
-            .find(|item| item["id"].as_str() == Some(page))?;
-        let reference = configured["source"].as_str()?.strip_prefix("ext:")?;
-        let (id, name) = reference.split_once('/')?;
-        let snapshots = self.extension_snapshots.read().unwrap();
-        let entry = snapshots[id]["sources"][name]
-            .as_array()?
-            .iter()
-            .find(|entry| entry["id"].as_str() == Some(button))?;
-        let action = entry["action"]["id"].as_str()?;
-        Some(
-            serde_json::json!({"type":format!("ext:{id}/{action}"),"arguments":entry["action"]["arguments"]}),
-        )
-    }
-
-    pub fn clients(&self) -> Vec<ClientSummary> {
-        self.clients.read().unwrap().clone()
-    }
-
-    pub fn client_connected(&self, name: &str, address: &str) -> u64 {
-        let id = self.next_client.fetch_add(1, Ordering::Relaxed);
-        let count = {
-            let mut clients = self.clients.write().unwrap();
-            clients.push(ClientSummary {
-                id,
-                address: address.into(),
-                device_id: name.into(),
-                name: name.into(),
-            });
-            clients.len()
-        };
-        self.update(|status| {
-            status.connected = count;
-            status.last_event = format!("Console {name} connected from {address}");
-        });
-        id
-    }
-
-    pub fn client_disconnected(&self, id: u64, name: &str) {
-        let count = {
-            let mut clients = self.clients.write().unwrap();
-            clients.retain(|client| client.id != id);
-            clients.len()
-        };
-        self.update(|status| {
-            status.connected = count;
-            status.last_event = format!("Console {name} disconnected");
-        });
-    }
-
-    pub fn paired_devices(&self) -> Vec<Value> {
-        self.credentials
-            .lock()
-            .unwrap()
-            .devices
-            .keys()
-            .map(|name| serde_json::json!({"id":name,"name":name,"created_at":"","last_seen":""}))
-            .collect()
-    }
-
-    pub fn rotate_pairing(&self) -> String {
-        let code = new_code();
-        self.pairing.lock().unwrap().code = code.clone();
-        self.update(|status| {
-            status.pairing_code = code.clone();
-            status.last_event = "Pairing code rotated".into();
-        });
-        code
-    }
-
-    pub fn revoke_device(&self, name: &str) -> Result<bool, String> {
-        let mut credentials = self.credentials.lock().unwrap();
-        if !credentials.devices.contains_key(name) {
-            return Ok(false);
-        }
-        let mut next = CredentialFile {
-            devices: credentials.devices.clone(),
-        };
-        next.devices.remove(name);
-        persist_credentials(&self.credentials_path, &next)?;
-        *credentials = next;
-        let count = credentials.devices.len();
-        drop(credentials);
-        let _ = self.revoked.send(name.to_owned());
-        self.update(|status| {
-            status.paired = count;
-            status.last_event = format!("Console {name} revoked");
-        });
-        Ok(true)
-    }
-
-    pub fn authenticate(
-        &self,
-        token: Option<&str>,
-        pair_code: Option<&str>,
-        device: &str,
-        peer: IpAddr,
-    ) -> Result<Option<String>, &'static str> {
-        if let Some(token) = token {
-            let digest = hex::encode(Sha256::digest(token.as_bytes()));
-            let credentials = self.credentials.lock().unwrap();
-            if credentials
-                .devices
-                .get(device)
-                .is_some_and(|saved| saved.as_bytes().ct_eq(digest.as_bytes()).into())
-            {
-                return Ok(None);
-            }
-        }
-
-        let mut pairing = self.pairing.lock().unwrap();
-        let now = Instant::now();
-        pairing
-            .all
-            .retain(|at| now.duration_since(*at) < Duration::from_secs(60));
-        let attempts = pairing.by_ip.entry(peer).or_default();
-        attempts.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
-        if attempts.len() >= 5 || pairing.all.len() >= 30 {
-            return Err("pairing_rate_limited");
-        }
-        pairing.by_ip.entry(peer).or_default().push(now);
-        pairing.all.push(now);
-        if pair_code.map(|code| code.as_bytes().ct_eq(pairing.code.as_bytes()).into()) != Some(true)
-        {
-            return Err("pairing_required");
-        }
-
-        let mut raw = [0_u8; 32];
-        SysRng
-            .try_fill_bytes(&mut raw)
-            .map_err(|_| "entropy_unavailable")?;
-        let issued = hex::encode(raw);
-        let digest = hex::encode(Sha256::digest(issued.as_bytes()));
-        let mut credentials = self.credentials.lock().unwrap();
-        let mut next = CredentialFile {
-            devices: credentials.devices.clone(),
-        };
-        next.devices.insert(device.to_string(), digest);
-        persist_credentials(&self.credentials_path, &next).map_err(|_| "credential_store_error")?;
-        *credentials = next;
-        pairing.code = new_code();
-        let new_code = pairing.code.clone();
-        let count = credentials.devices.len();
-        drop(credentials);
-        drop(pairing);
-        self.update(|status| {
-            status.pairing_code = new_code;
-            status.paired = count;
-            status.last_event = format!("Console {device} paired");
-        });
-        Ok(Some(issued))
     }
 }
 

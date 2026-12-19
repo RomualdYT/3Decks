@@ -170,8 +170,11 @@ pub async fn run(
                         Some(message.user_id.as_str()) != event["target_user_id"].as_str()
                     }),
                     "channel.chat.clear" => snapshot.messages.clear(),
-                    _ => {}
+                    _ => continue,
                 }
+                drop(snapshot);
+                service.history_changed.notify_one();
+                service.snapshot_changed.notify_one();
             }
             _ => {}
         }

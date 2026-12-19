@@ -1,5 +1,6 @@
 mod badges;
 mod model;
+pub(crate) use model::HISTORY_LIMIT;
 mod session;
 mod storage;
 mod twitch;
@@ -40,6 +41,8 @@ pub struct Service {
     auth_generation: AtomicU64,
     changes: watch::Sender<u64>,
     snapshot: RwLock<Snapshot>,
+    pub snapshot_changed: tokio::sync::Notify,
+    history_changed: tokio::sync::Notify,
     http: reqwest::Client,
     badges: Mutex<badges::Cache>,
 }
@@ -81,6 +84,8 @@ impl Service {
             authorization: RwLock::new(None),
             auth_generation: AtomicU64::new(0),
             changes,
+            snapshot_changed: tokio::sync::Notify::new(),
+            history_changed: tokio::sync::Notify::new(),
             snapshot: RwLock::new(Snapshot {
                 status: status.into(),
                 ..Snapshot::default()
@@ -115,6 +120,7 @@ impl Service {
     }
     fn set_status(&self, status: &str) {
         self.snapshot.write().unwrap().status = status.into();
+        self.snapshot_changed.notify_one();
     }
 
     pub fn configure(&self, candidate: Settings) -> Result<View, String> {
@@ -130,6 +136,7 @@ impl Service {
             || !candidate.enabled
         {
             self.snapshot.write().unwrap().messages.clear();
+            self.history_changed.notify_one();
         }
         if settings.client_id() != candidate.client_id() {
             self.auth_generation.fetch_add(1, Ordering::SeqCst);
@@ -144,6 +151,7 @@ impl Service {
         }
         *settings = candidate;
         drop(settings);
+        self.snapshot_changed.notify_one();
         if reconnect {
             self.notify();
         }
@@ -243,6 +251,7 @@ impl Service {
         *credentials = None;
         self.account.write().unwrap().clear();
         self.snapshot.write().unwrap().messages.clear();
+        self.history_changed.notify_one();
         self.set_status("authorization_required");
         drop(credentials);
         self.notify();

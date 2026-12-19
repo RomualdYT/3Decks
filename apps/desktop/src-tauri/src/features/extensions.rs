@@ -1,22 +1,28 @@
 //! Native extension API 1. Packages are inert until the user approves their
 //! fingerprint; target-specific executables speak bounded JSON-lines stdio.
+mod package;
+mod registry;
 mod runtime;
-use runtime::Runtime;
+mod validation;
+use package::{fingerprint, install_archive, portable_path};
+use registry::{read_object, write_private_json};
 pub use runtime::ActionRequest;
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use runtime::Runtime;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{Notify, watch},
 };
+use validation::{load_manifest, parse_reference, validate_snapshot, validate_values};
 
 const MAX_MESSAGE: usize = 64 * 1024;
 const MAX_ARCHIVE: u64 = 4 * 1024 * 1024;
@@ -95,33 +101,47 @@ struct Package {
 
 impl Package {
     fn status(&self) -> String {
-        self.worker.as_ref().map(Runtime::status).unwrap_or_else(|| self.status.clone())
+        self.worker
+            .as_ref()
+            .map(Runtime::status)
+            .unwrap_or_else(|| self.status.clone())
     }
     fn view(&self) -> runtime::View {
-        self.worker.as_ref().map(Runtime::view).unwrap_or_else(|| runtime::View {
-            status: self.status.clone(), error: self.error.clone(),
-            snapshot: self.snapshot.clone(), updated_at: self.updated_at,
-        })
+        self.worker
+            .as_ref()
+            .map(Runtime::view)
+            .unwrap_or_else(|| runtime::View {
+                status: self.status.clone(),
+                error: self.error.clone(),
+                snapshot: self.snapshot.clone(),
+                updated_at: self.updated_at,
+            })
     }
 }
 
 pub struct ExtensionHost {
     root: PathBuf,
+    active: watch::Receiver<bool>,
+    pub changed: Arc<Notify>,
     packages: HashMap<String, Package>,
     errors: Vec<String>,
     registry: Value,
     registry_error: Option<String>,
+    published_catalog: HashMap<String, (String, bool)>,
 }
 
 impl ExtensionHost {
-    pub fn new(root: PathBuf) -> Result<Self, String> {
+    pub fn new(root: PathBuf, active: watch::Receiver<bool>) -> Result<Self, String> {
         fs::create_dir_all(root.join("packages")).map_err(|e| e.to_string())?;
         let mut host = Self {
             root,
+            active,
+            changed: Default::default(),
             packages: HashMap::new(),
             errors: Vec::new(),
             registry: json!({}),
             registry_error: None,
+            published_catalog: HashMap::new(),
         };
         host.rescan()?;
         Ok(host)
@@ -143,6 +163,26 @@ impl ExtensionHost {
         json!({"api_version":1,"directory":self.root,"extensions":extensions,"errors":self.errors})
     }
 
+    /// Only manifests and readiness affect the catalog. Polling a dashboard
+    /// should not rebuild all action and source descriptors.
+    pub fn changed_catalog(&mut self) -> Option<Value> {
+        let next: HashMap<_, _> = self
+            .packages
+            .iter()
+            .map(|(id, package)| {
+                (
+                    id.clone(),
+                    (package.digest.clone(), package.status() == "ready"),
+                )
+            })
+            .collect();
+        if self.published_catalog == next {
+            return None;
+        }
+        self.published_catalog = next;
+        Some(self.catalog())
+    }
+
     pub fn catalog(&self) -> Value {
         let mut actions = Vec::new();
         let mut sources = Vec::new();
@@ -150,7 +190,10 @@ impl ExtensionHost {
         for package in self.packages.values() {
             let manifest = &package.manifest;
             let id = manifest["id"].as_str().unwrap_or("");
-            let supported = package.status() == "ready";
+            let supported = self
+                .published_catalog
+                .get(id)
+                .is_some_and(|(_, ready)| *ready);
             for (group, output) in [
                 ("actions", &mut actions),
                 ("sources", &mut sources),
@@ -425,15 +468,26 @@ impl ExtensionHost {
         let data_dir = self.root.join("data").join(id).join("storage");
         fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
         let settings = validate_values(&package.manifest["settings"], &package.settings)?;
-        package.worker = Some(Runtime::spawn(worker, package.manifest.clone(), json!({"api_version":1,"extension_id":id,"settings":settings,"data_dir":data_dir,"platform":platform()})));
+        package.worker = Some(Runtime::spawn(
+            worker,
+            package.manifest.clone(),
+            self.active.clone(),
+            self.changed.clone(),
+            json!({"api_version":1,"extension_id":id,"settings":settings,"data_dir":data_dir,"platform":platform()}),
+        ));
         Ok(())
     }
 
     /// Start due runtimes without waiting for any extension process.
     pub fn refresh(&mut self) {
-        let ids: Vec<_> = self.packages.iter()
-            .filter(|(_, package)| package.enabled && package.worker.is_none() && package.status == "starting")
-            .map(|(id, _)| id.clone()).collect();
+        let ids: Vec<_> = self
+            .packages
+            .iter()
+            .filter(|(_, package)| {
+                package.enabled && package.worker.is_none() && package.status == "starting"
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         for id in ids {
             if let Err(error) = self.start(&id) {
                 if let Some(package) = self.packages.get_mut(&id) {
@@ -444,17 +498,26 @@ impl ExtensionHost {
         }
     }
 
-    pub fn prepare_action(&self, reference: &str, arguments: &Value) -> Result<ActionRequest, String> {
-        let (id, action) = parse_reference(reference).ok_or("Invalid extension action reference")?;
+    pub fn prepare_action(
+        &self,
+        reference: &str,
+        arguments: &Value,
+    ) -> Result<ActionRequest, String> {
+        let (id, action) =
+            parse_reference(reference).ok_or("Invalid extension action reference")?;
         let item = self.packages.get(id).ok_or("Extension missing")?;
         if !item.enabled || !matches!(item.status().as_str(), "starting" | "ready") {
             return Err("Extension unavailable; check Extensions".into());
         }
-        let spec = item.manifest["actions"].as_array()
+        let spec = item.manifest["actions"]
+            .as_array()
             .and_then(|actions| actions.iter().find(|entry| entry["id"] == action))
             .ok_or("Extension action not declared")?;
         let checked = validate_values(&spec["arguments"], arguments)?;
-        Ok(item.worker.as_ref().ok_or("Extension worker unavailable")?
+        Ok(item
+            .worker
+            .as_ref()
+            .ok_or("Extension worker unavailable")?
             .action(json!({"action":action,"arguments":checked})))
     }
 
@@ -462,7 +525,9 @@ impl ExtensionHost {
     pub async fn poll_all(&mut self) {
         self.refresh();
         for package in self.packages.values() {
-            if let Some(runtime) = &package.worker { let _ = runtime.poll().await; }
+            if let Some(runtime) = &package.worker {
+                let _ = runtime.poll().await;
+            }
         }
     }
 
@@ -470,7 +535,6 @@ impl ExtensionHost {
     pub async fn execute(&self, reference: &str, arguments: &Value) -> Result<String, String> {
         self.prepare_action(reference, arguments)?.run().await
     }
-
 }
 
 fn platform() -> &'static str {
@@ -499,520 +563,6 @@ fn now() -> f64 {
         .unwrap_or_default()
         .as_secs_f64()
 }
-fn parse_reference(value: &str) -> Option<(&str, &str)> {
-    let rest = value.strip_prefix("ext:")?;
-    let (id, name) = rest.split_once('/')?;
-    if valid_id(id) && valid_key(name) {
-        Some((id, name))
-    } else {
-        None
-    }
-}
-fn valid_id(value: &str) -> bool {
-    (3..=48).contains(&value.len())
-        && value.starts_with(|c: char| c.is_ascii_lowercase())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-}
-fn valid_key(value: &str) -> bool {
-    (1..=32).contains(&value.len())
-        && value.starts_with(|c: char| c.is_ascii_lowercase())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-}
-fn read_object(path: &Path) -> Result<Value, String> {
-    if !path.exists() {
-        return Ok(json!({}));
-    }
-    let data = fs::read(path).map_err(|e| e.to_string())?;
-    let value: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-    if !value.is_object() {
-        return Err(format!("{} must be an object", path.display()));
-    }
-    Ok(value)
-}
-fn write_private_json(path: &Path, value: &Value) -> Result<(), String> {
-    fs::create_dir_all(path.parent().ok_or("Invalid path")?).map_err(|e| e.to_string())?;
-    let temporary = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary).map_err(|e| e.to_string())?;
-    file.write_all(&serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    fs::rename(&temporary, path).map_err(|e| e.to_string())
-}
-
-fn portable_path(name: &str) -> Result<PathBuf, String> {
-    if name.is_empty()
-        || name.contains('\\')
-        || name.contains(':')
-        || name.chars().any(|c| c.is_control())
-    {
-        return Err("Unsafe package path".into());
-    }
-    let path = Path::new(name);
-    if path
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err("Unsafe package path".into());
-    }
-    for part in path.components() {
-        let text = part.as_os_str().to_string_lossy();
-        let stem = text.split('.').next().unwrap_or("").to_ascii_uppercase();
-        if text.ends_with(['.', ' '])
-            || [
-                "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-                "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
-                "LPT9",
-            ]
-            .contains(&stem.as_str())
-        {
-            return Err("Non-portable package path".into());
-        }
-    }
-    Ok(path.to_path_buf())
-}
-
-fn fingerprint(root: &Path) -> Result<String, String> {
-    let mut paths = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut size = 0u64;
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path.is_symlink() {
-                return Err("Package symlink forbidden".into());
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                size += path.metadata().map_err(|e| e.to_string())?.len();
-                paths.push(path);
-                if paths.len() > MAX_FILES || size > MAX_PACKAGE {
-                    return Err("Package exceeds limits".into());
-                }
-            }
-        }
-    }
-    paths.sort();
-    let mut hash = Sha256::new();
-    for path in paths {
-        let name = path
-            .strip_prefix(root)
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .replace('\\', "/");
-        portable_path(&name)?;
-        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-        hash.update((name.len() as u32).to_be_bytes());
-        hash.update(name.as_bytes());
-        hash.update((bytes.len() as u64).to_be_bytes());
-        hash.update(bytes);
-    }
-    Ok(hex::encode(hash.finalize()))
-}
-
-fn load_manifest(root: &Path) -> Result<Value, String> {
-    let path = root.join("extension.json");
-    if path.metadata().map_err(|e| e.to_string())?.len() > MAX_MESSAGE as u64 {
-        return Err("Manifest exceeds 64 KiB".into());
-    }
-    let data = fs::read(path).map_err(|e| e.to_string())?;
-    let mut value: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-    if value["api_version"] != 1 {
-        return Err("Unsupported extension API".into());
-    }
-    let id = value["id"].as_str().ok_or("Extension ID missing")?;
-    if !valid_id(id) {
-        return Err("Invalid extension ID".into());
-    }
-    if !value["version"]
-        .as_str()
-        .is_some_and(|version| version.len() < 65 && version.split('.').count() >= 3)
-    {
-        return Err("Invalid extension version".into());
-    }
-    for field in ["name", "description"] {
-        if !value[field].is_string() && !value[field]["en"].is_string() {
-            return Err(format!("{field}: English text required"));
-        }
-    }
-    if !value["author"]
-        .as_str()
-        .is_some_and(|author| !author.is_empty() && author.len() <= 100)
-    {
-        return Err("Invalid author".into());
-    }
-    if value["runtime"] != "native" {
-        return Err("Only native extension packages are supported".into());
-    }
-    if value.get("command").is_some() || value.get("entrypoint").is_some() {
-        return Err("Native extensions declare binaries, not commands or scripts".into());
-    }
-    let binaries = value["binaries"]
-        .as_object()
-        .ok_or("Native binaries missing")?;
-    if binaries.is_empty() || binaries.len() > 6 {
-        return Err("Expected 1–6 native binaries".into());
-    }
-    let mut platforms = HashSet::new();
-    for (target, binary) in binaries {
-        if !matches!(
-            target.as_str(),
-            "darwin-aarch64"
-                | "darwin-x86_64"
-                | "win32-aarch64"
-                | "win32-x86_64"
-                | "linux-aarch64"
-                | "linux-x86_64"
-        ) {
-            return Err("Unsupported native target".into());
-        }
-        let relative = portable_path(binary.as_str().ok_or("Invalid native binary path")?)?;
-        if relative.components().next() != Some(Component::Normal("bin".as_ref()))
-            || !root.join(&relative).is_file()
-            || root.join(&relative).is_symlink()
-        {
-            return Err("Native binary must be a package-local file in bin/".into());
-        }
-        platforms.insert(target.split('-').next().unwrap());
-    }
-    let mut platforms: Vec<_> = platforms.into_iter().collect();
-    platforms.sort_unstable();
-    value["platforms"] = json!(platforms);
-    if !value["platforms"].as_array().is_some_and(|platforms| {
-        !platforms.is_empty()
-            && platforms
-                .iter()
-                .all(|platform| matches!(platform.as_str(), Some("darwin" | "win32" | "linux")))
-    }) {
-        return Err("Invalid extension platforms".into());
-    }
-    if !value["permissions"].is_array() {
-        value["permissions"] = json!([]);
-    }
-    if !value["permissions"].as_array().is_some_and(|permissions| {
-        permissions.iter().all(|permission| {
-            matches!(
-                permission.as_str(),
-                Some("network" | "filesystem" | "system" | "notifications")
-            )
-        })
-    }) {
-        return Err("Invalid extension permission".into());
-    }
-    if !value["settings"].is_array() {
-        value["settings"] = json!([]);
-    }
-    if value["settings"]
-        .as_array()
-        .is_some_and(|settings| settings.len() > 16)
-    {
-        return Err("Too many extension settings".into());
-    }
-    if let Some(settings) = value["settings"].as_array_mut() {
-        let mut names = HashSet::new();
-        for field in settings {
-            let name = field["name"]
-                .as_str()
-                .ok_or("Setting name missing")?
-                .to_owned();
-            if !valid_key(&name) || !names.insert(name.clone()) {
-                return Err("Invalid or duplicate setting name".into());
-            }
-            let kind = field["type"].as_str().unwrap_or("text").to_owned();
-            if !matches!(
-                kind.as_str(),
-                "text" | "password" | "number" | "boolean" | "select"
-            ) {
-                return Err("Invalid setting type".into());
-            }
-            if kind == "password" && !field["default"].is_null() {
-                return Err("Password defaults are forbidden".into());
-            }
-            field["type"] = json!(kind);
-            if field["label"].is_null() {
-                field["label"] = json!(name);
-            }
-            if field["description"].is_null() {
-                field["description"] = json!("");
-            }
-            if field["required"].is_null() {
-                field["required"] = json!(false);
-            }
-            if kind == "select"
-                && !field["choices"]
-                    .as_array()
-                    .is_some_and(|choices| (1..=32).contains(&choices.len()))
-            {
-                return Err("Select setting needs 1–32 choices".into());
-            }
-        }
-    }
-    let interval = value["poll_interval"].as_f64().unwrap_or(2.0);
-    if !(0.5..=60.0).contains(&interval) {
-        return Err("Invalid poll interval".into());
-    }
-    value["poll_interval"] = json!(interval);
-    for (group, max) in [("actions", 32), ("sources", 8), ("dashboards", 8)] {
-        if !value[group].is_array() {
-            value[group] = json!([]);
-        }
-        let items = value[group].as_array_mut().unwrap();
-        if items.len() > max {
-            return Err(format!("Too many {group}"));
-        }
-        let mut seen = HashSet::new();
-        for entry in items {
-            let name = entry["id"]
-                .as_str()
-                .ok_or("Contribution ID missing")?
-                .to_owned();
-            if !valid_key(&name) || !seen.insert(name) {
-                return Err(format!("Invalid or duplicate {group} ID"));
-            }
-            if !entry["title"].is_string() && !entry["title"]["en"].is_string() {
-                return Err(format!("{group} title is required"));
-            }
-            if entry["description"].is_null() {
-                entry["description"] = entry["title"].clone();
-            }
-            if entry["icon"].is_null() {
-                entry["icon"] = json!("app");
-            }
-            if entry["color"].is_null() {
-                entry["color"] = json!("#66CB10");
-            }
-            if !entry["icon"].as_str().is_some_and(|icon| icon.len() <= 16)
-                || !entry["color"].as_str().is_some_and(color_ok)
-            {
-                return Err(format!("Invalid {group} icon or color"));
-            }
-        }
-    }
-    if let Some(actions) = value["actions"].as_array_mut() {
-        for action in actions {
-            if !action["arguments"].is_array() {
-                action["arguments"] = json!([]);
-            }
-        }
-    }
-    Ok(value)
-}
-
-fn validate_values(specs: &Value, values: &Value) -> Result<Value, String> {
-    let supplied = values.as_object().ok_or("Parameters must be an object")?;
-    let fields = specs.as_array().ok_or("Invalid field declarations")?;
-    if fields.len() > 16 {
-        return Err("Too many fields".into());
-    }
-    let mut output = serde_json::Map::new();
-    for key in supplied.keys() {
-        if !fields.iter().any(|field| field["name"] == *key) {
-            return Err(format!("Unknown field: {key}"));
-        }
-    }
-    for field in fields {
-        let name = field["name"].as_str().ok_or("Field name missing")?;
-        if !valid_key(name) {
-            return Err("Invalid field name".into());
-        }
-        let value = supplied.get(name).or_else(|| field.get("default"));
-        if let Some(value) = value {
-            let kind = field["type"].as_str().unwrap_or("text");
-            let valid = match kind {
-                "boolean" => value.is_boolean(),
-                "number" => value.as_f64().is_some_and(|number| {
-                    number.is_finite()
-                        && number >= field["min"].as_f64().unwrap_or(f64::NEG_INFINITY)
-                        && number <= field["max"].as_f64().unwrap_or(f64::INFINITY)
-                }),
-                "select" => value.as_str().is_some_and(|text| {
-                    field["choices"]
-                        .as_array()
-                        .is_some_and(|choices| choices.iter().any(|choice| choice["value"] == text))
-                }),
-                "text" | "password" => value.as_str().is_some_and(|text| text.len() <= 2048),
-                _ => false,
-            };
-            if !valid {
-                return Err(format!("Invalid {name} value"));
-            }
-            output.insert(name.to_owned(), value.clone());
-        } else if field["required"] == true {
-            return Err(format!("{name} is required"));
-        }
-    }
-    Ok(Value::Object(output))
-}
-fn validate_snapshot(manifest: &Value, raw: &Value) -> Result<(), String> {
-    if !raw.is_object() || serde_json::to_vec(raw).map_err(|e| e.to_string())?.len() > 60_000 {
-        return Err("Extension poll must be a bounded object".into());
-    }
-    if let Some(states) = raw["states"].as_object() {
-        if states.len() > 32
-            || states
-                .iter()
-                .any(|(key, value)| !valid_key(key) || !value.is_boolean())
-        {
-            return Err("Invalid extension states".into());
-        }
-    }
-    for group in ["sources", "dashboards"] {
-        let Some(values) = raw[group].as_object() else {
-            continue;
-        };
-        let declared: HashSet<_> = manifest[group]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item["id"].as_str())
-            .collect();
-        if values.keys().any(|name| !declared.contains(name.as_str())) {
-            return Err(format!("Undeclared {group}"));
-        }
-        for value in values.values() {
-            if group == "sources" {
-                let entries = value.as_array().ok_or("Source must be a list")?;
-                if entries.len() > 32 {
-                    return Err("Too many source entries".into());
-                }
-                let mut seen = HashSet::new();
-                for entry in entries {
-                    let id = entry["id"].as_str().ok_or("Source entry ID missing")?;
-                    if !valid_key(id) || !seen.insert(id) {
-                        return Err("Invalid or duplicate source entry".into());
-                    }
-                    if !localized_ok(&entry["label"], 64) || !localized_ok(&entry["detail"], 80) {
-                        return Err("Source label or detail exceeds limit".into());
-                    }
-                    if !entry["icon"].as_str().is_some_and(|icon| icon.len() <= 16)
-                        || !entry["color"].as_str().is_some_and(color_ok)
-                        || !entry["active"].is_boolean()
-                    {
-                        return Err("Invalid source entry display fields".into());
-                    }
-                    let action = entry["action"]["id"]
-                        .as_str()
-                        .ok_or("Source action missing")?;
-                    let spec = manifest["actions"]
-                        .as_array()
-                        .and_then(|items| items.iter().find(|item| item["id"] == action))
-                        .ok_or("Source action undeclared")?;
-                    validate_values(&spec["arguments"], &entry["action"]["arguments"])?;
-                }
-            } else {
-                let cards = value["cards"].as_array().ok_or("Dashboard cards missing")?;
-                if cards.len() > 4 || !localized_ok(&value["title"], 64) {
-                    return Err("Invalid dashboard".into());
-                }
-                for card in cards {
-                    if !localized_ok(&card["label"], 48)
-                        || !card["value"].as_str().is_some_and(|text| text.len() <= 40)
-                        || !localized_ok(&card["detail"], 80)
-                    {
-                        return Err("Invalid dashboard card".into());
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-fn localized_ok(value: &Value, max: usize) -> bool {
-    value.as_str().is_some_and(|text| text.len() <= max)
-        || value["en"].as_str().is_some_and(|text| text.len() <= max)
-}
-fn color_ok(value: &str) -> bool {
-    value.len() == 7
-        && value.starts_with('#')
-        && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn install_archive(archive: &Path, root: &Path) -> Result<String, String> {
-    if archive.metadata().map_err(|e| e.to_string())?.len() > MAX_ARCHIVE {
-        return Err("Archive exceeds 4 MiB".into());
-    }
-    let file = fs::File::open(archive).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    if zip.len() > MAX_FILES {
-        return Err("Archive exceeds 256 entries".into());
-    }
-    let staging = root.join(format!(".install-{}", rand::random::<u64>()));
-    fs::create_dir(&staging).map_err(|e| e.to_string())?;
-    let outcome = (|| -> Result<String, String> {
-        let mut names = HashSet::new();
-        let mut total = 0u64;
-        for index in 0..zip.len() {
-            let mut entry = zip.by_index(index).map_err(|e| e.to_string())?;
-            let name = entry.name().to_owned();
-            let path = portable_path(name.trim_end_matches('/'))?;
-            if !names.insert(name.to_ascii_lowercase()) {
-                return Err("Duplicate package entry".into());
-            }
-            if entry.is_symlink() {
-                return Err("Package symlink forbidden".into());
-            }
-            total += entry.size();
-            if total > MAX_PACKAGE {
-                return Err("Package exceeds 16 MiB".into());
-            }
-            let target = staging.join(path);
-            if entry.is_dir() {
-                fs::create_dir_all(target).map_err(|e| e.to_string())?;
-            } else {
-                fs::create_dir_all(target.parent().ok_or("Invalid package path")?)
-                    .map_err(|e| e.to_string())?;
-                let mut output = fs::File::create(&target).map_err(|e| e.to_string())?;
-                std::io::copy(&mut (&mut entry).take(MAX_PACKAGE + 1), &mut output)
-                    .map_err(|e| e.to_string())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = if entry.unix_mode().unwrap_or(0) & 0o111 != 0 {
-                        0o700
-                    } else {
-                        0o600
-                    };
-                    fs::set_permissions(&target, fs::Permissions::from_mode(mode))
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        let manifest = load_manifest(&staging)?;
-        #[cfg(unix)]
-        if let Some(path) = manifest["binaries"][target_key()].as_str() {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(staging.join(path), fs::Permissions::from_mode(0o700))
-                .map_err(|e| e.to_string())?;
-        }
-        fingerprint(&staging)?;
-        let id = manifest["id"]
-            .as_str()
-            .ok_or("Invalid package ID")?
-            .to_owned();
-        let dest = root.join("packages").join(&id);
-        if dest.exists() {
-            return Err("Already installed; remove old package before import".into());
-        }
-        fs::rename(&staging, dest).map_err(|e| e.to_string())?;
-        Ok(id)
-    })();
-    if outcome.is_err() {
-        let _ = fs::remove_dir_all(&staging);
-    }
-    outcome
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,7 +662,8 @@ mod tests {
             serde_json::to_vec(&legacy).unwrap(),
         )
         .unwrap();
-        let mut host = ExtensionHost::new(root.clone()).unwrap();
+        let (_active, display) = tokio::sync::watch::channel(true);
+        let mut host = ExtensionHost::new(root.clone(), display).unwrap();
         let digest = host.packages["com.example.worker"].digest.clone();
         assert!(host.manage(json!({"operation":"enable","id":"com.example.worker","trust":true,"digest":"wrong"})).await.is_err());
         host.manage(
@@ -1121,7 +672,12 @@ mod tests {
         .await
         .unwrap();
         host.poll_all().await;
-        assert_eq!(host.describe()["extensions"][0]["status"], "ready", "{}", host.describe());
+        assert_eq!(
+            host.describe()["extensions"][0]["status"],
+            "ready",
+            "{}",
+            host.describe()
+        );
         assert_eq!(
             host.execute("ext:com.example.worker/increment", &json!({}))
                 .await
@@ -1135,10 +691,11 @@ mod tests {
         host.manage(json!({"operation":"disable","id":"com.example.worker"}))
             .await
             .unwrap();
-        assert!(host
-            .execute("ext:com.example.worker/increment", &json!({}))
-            .await
-            .is_err());
+        assert!(
+            host.execute("ext:com.example.worker/increment", &json!({}))
+                .await
+                .is_err()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
