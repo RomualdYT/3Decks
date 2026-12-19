@@ -12,7 +12,7 @@ interface Panel {
     progress?: number;
   }>;
 }
-export interface SourceItem {
+interface SourceItem {
   id: string;
   label: Localized;
   detail: Localized;

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { pollWhileVisible } from "../utils/visibility";
 import type { StreamChatSettings, StreamChatView } from "./types";
 
 const SETTINGS_KEYS = [
@@ -57,38 +58,38 @@ export function useStreamChat() {
     mounted.current = true;
     if (!controls) return;
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let polling = false;
     const poll = async () => {
+      if (polling || inFlight.current) return;
+      polling = true;
       const request = generation.current;
       try {
-        if (document.visibilityState !== "hidden" && !inFlight.current) {
-          const result = await controls.getStreamChat();
-          if (
-            !cancelled &&
-            request === generation.current &&
-            !inFlight.current
-          ) {
-            const previous = serverSettings.current;
-            serverSettings.current = result.settings;
-            setView(result);
-            setDraft((current) =>
-              mergeSettings(current, previous, result.settings),
-            );
-          }
+        const result = await controls.getStreamChat();
+        if (
+          !cancelled &&
+          request === generation.current &&
+          !inFlight.current
+        ) {
+          const previous = serverSettings.current;
+          serverSettings.current = result.settings;
+          setView(result);
+          setDraft((current) =>
+            mergeSettings(current, previous, result.settings),
+          );
         }
       } catch (reason) {
         if (!cancelled && request === generation.current && !inFlight.current)
           setError(String(reason));
       } finally {
-        if (!cancelled) timer = setTimeout(() => void poll(), 1500);
+        polling = false;
       }
     };
-    void poll();
+    const stop = pollWhileVisible(poll, 1500);
     return () => {
       cancelled = true;
       mounted.current = false;
       generation.current++;
-      clearTimeout(timer);
+      stop();
     };
   }, [controls]);
   const dirty =

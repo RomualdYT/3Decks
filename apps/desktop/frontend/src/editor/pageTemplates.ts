@@ -17,7 +17,7 @@ export type PageTemplateId =
   | "streaming"
   | "notifications"
   | "blank";
-export interface TemplateVariant {
+interface TemplateVariant {
   id: string;
   title: Copy;
   dashboard: string;
@@ -162,7 +162,7 @@ export const PAGE_TEMPLATES: readonly PageTemplate[] = [
   },
 ];
 
-export interface TemplateOptions {
+interface TemplateOptions {
   scenes?: string[];
   variant?: string;
   platform?: string;

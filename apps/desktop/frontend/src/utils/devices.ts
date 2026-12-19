@@ -1,7 +1,7 @@
 /**
  * Official friendly display names for Nintendo 3DS family hardware models.
  */
-export const DEVICE_MODEL_NAMES: Record<string, string> = {
+const DEVICE_MODEL_NAMES: Record<string, string> = {
   "3ds": "Nintendo 3DS",
   "3ds_xl": "Nintendo 3DS XL",
   "new_3ds": "New Nintendo 3DS",

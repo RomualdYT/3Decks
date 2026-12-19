@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { LucideIcon } from "lucide-react";
 import {
   AppWindow, Bell, Check, ChevronDown, ChevronLeft, ChevronRight, CirclePower, Copy, Eye, FileText, Folder, Gauge,
@@ -18,7 +19,7 @@ const ICONS: Record<string, LucideIcon> = {
   copy: Copy, refresh: RefreshCw, grip: GripVertical, more: MoreHorizontal, edit: Pencil, save: Save, undo: Undo2, check: Check,
 };
 
-export function DeckIcon({ name, size = 20, className }: { name: string; size?: number; className?: string }) {
+export const DeckIcon = memo(function DeckIcon({ name, size = 20, className }: { name: string; size?: number; className?: string }) {
   const Icon = ICONS[name] ?? AppWindow;
   return <Icon aria-hidden="true" className={className} size={size} strokeWidth={1.9} />;
-}
+});

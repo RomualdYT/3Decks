@@ -1,6 +1,6 @@
 import type { Schema } from "../app/types";
 
-export const CODE_TO_KEY = Object.freeze<Record<string, string>>({
+const CODE_TO_KEY = Object.freeze<Record<string, string>>({
   Escape: "escape", Enter: "return", NumpadEnter: "return", Tab: "tab", Space: "space",
   Backspace: "backspace", Delete: "forward_delete", ArrowLeft: "left", ArrowRight: "right",
   ArrowUp: "up", ArrowDown: "down", Home: "home", End: "end", PageUp: "pageup",

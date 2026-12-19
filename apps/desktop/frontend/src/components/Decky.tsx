@@ -1,7 +1,7 @@
 import { createContext, useContext, useState, type CSSProperties, type ReactNode } from "react";
 
 export const deckyMoods = ["idle", "wave", "search", "music", "sleep", "confused"] as const;
-export type DeckyMood = typeof deckyMoods[number];
+type DeckyMood = typeof deckyMoods[number];
 type Preference = { visible: boolean; setVisible: (value: boolean) => void };
 const DeckyContext = createContext<Preference>({ visible: true, setVisible: () => {} });
 const preferenceKey = "3decks.decky.visible.v1";

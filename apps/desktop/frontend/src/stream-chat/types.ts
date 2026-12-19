@@ -13,7 +13,7 @@ export interface StreamChatBadge {
   image: string;
 }
 
-export interface StreamChatMessage {
+interface StreamChatMessage {
   id: string;
   user_id: string;
   author: string;

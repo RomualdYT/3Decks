@@ -28,7 +28,7 @@ export interface ButtonInspectorProps {
   onDeselect: () => void;
 }
 
-export function actionSupportWarning(kind: string, spec: ActionSpec | undefined, schema: Schema, locale: Locale, platform?: string): string {
+function actionSupportWarning(kind: string, spec: ActionSpec | undefined, schema: Schema, locale: Locale, platform?: string): string {
   const fr = locale === "fr";
   if (kind.startsWith("ext:")) return fr
     ? "Vérifiez que cette intégration est installée et activée dans Extensions. Ses paramètres sont conservés."

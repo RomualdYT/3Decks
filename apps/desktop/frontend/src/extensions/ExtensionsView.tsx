@@ -1,5 +1,6 @@
 import { Button, Spinner, toast } from "@heroui/react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { pollWhileVisible } from "../utils/visibility";
 import { agentApi, type ExtensionRequest } from "../api/client";
 import type { ExtensionCatalog, Locale } from "../app/types";
 import { DeckIcon } from "../components/DeckIcon";
@@ -47,16 +48,14 @@ export function ExtensionsView({
   }, [onChanged]);
   useEffect(() => {
     active.current = true;
-    const poll = () => { if (!document.hidden && !refreshing.current) void refresh(); };
-    poll();
-    const timer = window.setInterval(poll, 4000);
-    document.addEventListener("visibilitychange", poll);
+    const stop = pollWhileVisible(() => {
+      if (!refreshing.current) void refresh();
+    }, 4000);
     return () => {
       active.current = false;
       refreshId.current += 1;
       refreshing.current = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", poll);
+      stop();
     };
   }, [refresh]);
   const operate = async (request: ExtensionRequest) => {
