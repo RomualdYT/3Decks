@@ -4,9 +4,9 @@
 #include "json.h"
 #include <arpa/inet.h>
 #include <assert.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,7 +140,9 @@ static void test_pairing_reconnect(void)
     read_frame(peer, received, sizeof(received));
     assert(!strcmp(received, "{\"type\":\"page.active\",\"system_stats\":false}"));
     app_pump_network(&app); net_poll();
-    assert(recv(peer, received, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    /* An unchanged page must not send a second frame. */
+    struct pollfd pending = {.fd = peer, .events = POLLIN};
+    assert(poll(&pending, 1, 0) == 0);
     app.config.pages[0].dashboard = DASH_SYSTEM;
     app_pump_network(&app); net_poll();
     assert(app.reported_system_dashboard);
