@@ -49,6 +49,6 @@ objc2-core-services = "0.3.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Match the COM interface types used by Tauri and webview2-com.
-windows-core = "0.62.2"
+windows-core = "0.101.0"
 webview2-com = "0.39.1"
-windows = { version = "0.62.2", features = ["ApplicationModel", "Data_Xml_Dom", "Foundation", "Foundation_Collections", "Media_Control", "Networking_Connectivity", "Storage_Streams", "UI_Notifications", "UI_Notifications_Management", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_Storage_EnhancedStorage", "Win32_Storage_Packaging_Appx", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.101.0", features = ["ApplicationModel", "Data_Xml_Dom", "Foundation", "Foundation_Collections", "Media_Control", "Networking_Connectivity", "Storage_Streams", "UI_Notifications", "UI_Notifications_Management", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_Storage_EnhancedStorage", "Win32_Storage_Packaging_Appx", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
